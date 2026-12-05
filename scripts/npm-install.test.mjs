@@ -164,6 +164,33 @@ test("automatic npm refresh failure warns without failing the binary upgrade", a
   assert.equal(messages.some((s) => s.includes("Your existing agent setup is ready")), false);
 });
 
+test("uninstall never leaves a hook pointing at a removed binary", async (t) => {
+  const home = isolatedHome(t);
+  const binDir = join(home, "bin");
+  const installed = join(binDir, process.platform === "win32" ? "deptrust.exe" : "deptrust");
+  write(installed, "binary fixture");
+  const codexHooks = join(home, ".codex", "hooks.json");
+  write(codexHooks, "{ not json");
+  const claudeSettings = join(home, ".claude", "settings.json");
+  write(claudeSettings, JSON.stringify({ model: "keep", hooks: { PreToolUse: [
+    { matcher: "Bash", hooks: [{ type: "command", command: installed, args: ["hook", "shell"] }] },
+  ] } }));
+  t.mock.method(console, "log", () => {});
+  t.mock.method(console, "warn", () => {});
+  const uninstall = () => main(["uninstall", "--hook", "--yes", "--bin-dir", binDir]);
+  const failure = await uninstall().then(() => null, (error) => error);
+  assert.deepEqual(JSON.parse(readFileSync(claudeSettings, "utf8")), { model: "keep" });
+  assert.equal(readFileSync(codexHooks, "utf8"), "{ not json");
+  assert.equal(existsSync(installed), true, "binary removed while a hooks file could not be cleaned");
+  assert.ok(failure.message.includes(codexHooks) && failure.message.includes(installed), failure.message);
+  write(codexHooks, JSON.stringify({ hooks: { PreToolUse: [
+    { matcher: "Bash", hooks: [{ type: "command", command: `'${installed}' hook shell` }] },
+  ] } }));
+  await uninstall();
+  assert.deepEqual(JSON.parse(readFileSync(codexHooks, "utf8")), {});
+  assert.equal(existsSync(installed), false);
+});
+
 test("source installer refreshes existing skills and keeps install success on refresh failure", async (t) => {
   if (process.platform === "win32") return t.skip("Bash source installer");
   const home = isolatedHome(t);

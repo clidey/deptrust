@@ -343,8 +343,18 @@ function uninstall(options) {
   const binaryName = process.platform === "win32" ? "deptrust.exe" : "deptrust";
   const installPath = join(options.binDir, binaryName);
 
-  rmSync(installPath, { force: true });
-  console.log(`Removed the deptrust binary from ${installPath}.`);
+  // Hooks go first and the binary last, so no hook is left pointing at a removed binary.
+  const hookFailures = [];
+  if (options.hook) {
+    for (const removeHook of [removeCodexHook, removeClaudeHook]) {
+      try {
+        removeHook();
+      } catch (error) {
+        hookFailures.push(error.message);
+        console.warn(`Skipped a hooks file: ${error.message}`);
+      }
+    }
+  }
 
   if (options.codexSkill) {
     const skillPath = join(homedir(), ".agents", "skills", "deptrust-package-check");
@@ -385,10 +395,12 @@ function uninstall(options) {
     }
   }
 
-  if (options.hook) {
-    removeCodexHook();
-    removeClaudeHook();
+  if (hookFailures.length > 0) {
+    throw new Error(`${hookFailures.join("; ")}. The deptrust binary was kept at ${installPath} because a deptrust hook in that file may still call it. Fix the file, then run uninstall again`);
   }
+
+  rmSync(installPath, { force: true });
+  console.log(`Removed the deptrust binary from ${installPath}.`);
 
   console.log("All done. deptrust's user-level files are gone, and your project files were left untouched.");
 }
