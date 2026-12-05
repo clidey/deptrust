@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -42,20 +43,15 @@ func TestNativeRefreshBacksUpExistingSkillAndIsIdempotent(t *testing.T) {
 	if string(read(path)) != deptrust.PackageCheckSkill() {
 		t.Fatal("installed skill does not match embedded source")
 	}
-	entries, err := os.ReadDir(parent)
+	backupParent := filepath.Join(home, ".agents", "skill-backups")
+	entries, err := os.ReadDir(backupParent)
 	if err != nil {
 		t.Fatal(err)
 	}
-	backups := []string{}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "deptrust-package-check.bak-") {
-			backups = append(backups, entry.Name())
-		}
+	if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "deptrust-package-check-") {
+		t.Fatalf("backups: %v", entries)
 	}
-	if len(backups) != 1 {
-		t.Fatalf("backups: %v", backups)
-	}
-	backup := filepath.Join(parent, backups[0])
+	backup := filepath.Join(backupParent, entries[0].Name())
 	if !bytes.Equal(read(filepath.Join(backup, "SKILL.md")), old) || string(read(filepath.Join(backup, "custom.txt"))) != "keep this too" {
 		t.Fatal("lost customization")
 	}
@@ -70,9 +66,67 @@ func TestNativeRefreshBacksUpExistingSkillAndIsIdempotent(t *testing.T) {
 	if err != nil || !info.ModTime().Equal(stamp) {
 		t.Fatal("unchanged skill was rewritten")
 	}
-	after, err := os.ReadDir(parent)
+	after, err := os.ReadDir(backupParent)
 	if err != nil || len(after) != len(entries) {
 		t.Fatal("repeat refresh created another backup")
+	}
+}
+
+func TestSkillUpdateLeavesOnlyTheSkillInTheSkillsDirectory(t *testing.T) {
+	home := t.TempDir()
+	parent := filepath.Join(home, ".agents", "skills")
+	target := filepath.Join(parent, "deptrust-package-check")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "SKILL.md"), []byte("old skill\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := configurePackageCheckSkill(home, false, &out); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Agents load every directory here that holds a SKILL.md, so a backup must live elsewhere.
+	if len(entries) != 1 || entries[0].Name() != "deptrust-package-check" {
+		names := []string{}
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("skills directory holds %v, want only deptrust-package-check", names)
+	}
+}
+
+func TestFailedSkillUpdateLeavesInstalledSkillInPlace(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory that cannot be written")
+	}
+	home := t.TempDir()
+	target := filepath.Join(home, ".agents", "skills", "deptrust-package-check")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(target, "SKILL.md")
+	if err := os.WriteFile(path, []byte("old skill\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(target, 0700) })
+	var out bytes.Buffer
+	if err := configurePackageCheckSkill(home, false, &out); err == nil {
+		t.Fatal("update into a read-only skill directory succeeded")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "old skill\n" {
+		t.Fatalf("installed skill changed: %q %v", b, err)
+	}
+	backups, err := os.ReadDir(filepath.Join(home, ".agents", "skill-backups"))
+	if err != nil || len(backups) != 0 {
+		t.Fatalf("failed update left backups: %v %v", backups, err)
 	}
 }
 

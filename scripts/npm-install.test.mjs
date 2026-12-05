@@ -79,9 +79,11 @@ test("upgrade replaces the binary and refreshes only existing integrations", asy
   assert.equal(existsSync(join(home, ".claude.json")), false);
   assert.equal(existsSync(join(home, ".claude", "settings.json")), false);
   assert.equal(readFileSync(skill, "utf8"), readFileSync(join(root, ".agents", "skills", "deptrust-package-check", "SKILL.md"), "utf8"));
-  const backups = readdirSync(dirname(dirname(skill))).filter((x) => x.startsWith("deptrust-package-check.bak-"));
+  const backupDir = join(home, ".agents", "skill-backups");
+  const backups = readdirSync(backupDir);
   assert.equal(backups.length, 1);
-  assert.match(readFileSync(join(dirname(dirname(skill)), backups[0], "SKILL.md"), "utf8"), /local customization/);
+  assert.match(readFileSync(join(backupDir, backups[0], "SKILL.md"), "utf8"), /local customization/);
+  assert.deepEqual(readdirSync(dirname(dirname(skill))), ["deptrust-package-check"]);
   const before = [readFileSync(codexPath, "utf8"), readFileSync(hooksPath, "utf8")];
   const runningMCP = spawn(installed, ["mcp"], { stdio: ["pipe", "ignore", "ignore"] });
   t.after(() => { runningMCP.stdin.end(); runningMCP.kill(); });
@@ -89,7 +91,7 @@ test("upgrade replaces the binary and refreshes only existing integrations", asy
   await upgrade();
   assert.equal(runningMCP.exitCode, null, "upgrade interrupted the running MCP process");
   assert.deepEqual([readFileSync(codexPath, "utf8"), readFileSync(hooksPath, "utf8")], before);
-  assert.equal(readdirSync(dirname(dirname(skill))).filter((x) => x.startsWith("deptrust-package-check.bak-")).length, 1);
+  assert.equal(readdirSync(backupDir).length, 1);
   // Existing registration invokes the upgraded hook, including the redirect fix.
   const response = JSON.parse(execFileSync(installed, ["hook", "tool"], {
     input: JSON.stringify({ tool_input: { command: "pnpm install 2>&1" } }), encoding: "utf8",
@@ -136,10 +138,11 @@ test("standalone binary installs and refreshes skills without npm or repository 
   writeFileSync(skill, "older skill with customization");
   execFileSync(binary, ["setup", "--refresh"], { cwd: home, env });
   assert.equal(readFileSync(skill, "utf8"), canonical);
-  const parent = dirname(dirname(skill));
-  const backups = readdirSync(parent).filter((x) => x.startsWith("deptrust-package-check.bak-"));
+  const backupDir = join(home, ".agents", "skill-backups");
+  const backups = readdirSync(backupDir);
   assert.equal(backups.length, 1);
-  assert.equal(readFileSync(join(parent, backups[0], "SKILL.md"), "utf8"), "older skill with customization");
+  assert.equal(readFileSync(join(backupDir, backups[0], "SKILL.md"), "utf8"), "older skill with customization");
+  assert.deepEqual(readdirSync(dirname(dirname(skill))), ["deptrust-package-check"]);
 });
 
 test("automatic npm refresh failure warns without failing the binary upgrade", async (t) => {
