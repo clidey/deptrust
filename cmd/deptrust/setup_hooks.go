@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -70,9 +71,23 @@ func reconcileHook(target hookTarget) (bool, error) {
 		return false, fmt.Errorf("read hook config %s: %w", target.path, err)
 	}
 	if len(contents) > 0 {
-		if err := json.Unmarshal(contents, &config); err != nil {
+		// UseNumber keeps numbers elsewhere in the user's file exactly as written.
+		decoder := json.NewDecoder(bytes.NewReader(contents))
+		decoder.UseNumber()
+		if err := decoder.Decode(&config); err != nil {
 			return false, fmt.Errorf("parse hook config %s: %w", target.path, err)
 		}
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			return false, fmt.Errorf("parse hook config %s: expected one JSON document", target.path)
+		}
+	}
+	// Keep the mode of an existing file; a new one is private.
+	mode := os.FileMode(0600)
+	if info, err := os.Stat(target.path); err == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return false, fmt.Errorf("read hook config %s: %w", target.path, err)
 	}
 
 	hooks, err := object(config, "hooks")
@@ -126,7 +141,7 @@ func reconcileHook(target hookTarget) (bool, error) {
 		}
 		return false, fmt.Errorf("write hook config %s: %w", target.path, err)
 	}
-	if err := temporary.Chmod(0600); err != nil {
+	if err := temporary.Chmod(mode); err != nil {
 		if closeErr := temporary.Close(); closeErr != nil {
 			return false, fmt.Errorf("set hook config permissions %s: %v; close temporary config: %w", target.path, err, closeErr)
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -105,6 +106,55 @@ func TestReconcileHookCreatesMissingConfig(t *testing.T) {
 	preToolUse := config["hooks"].(map[string]any)["PreToolUse"].([]any)
 	if len(preToolUse) != 1 {
 		t.Fatalf("PreToolUse entries = %d, want 1", len(preToolUse))
+	}
+}
+
+func TestReconcileHookKeepsFileModeAndLargeNumbers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"limit": 9007199254740993, "ratio": 1.50, "hooks": {}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := reconcileHook(hookTarget{path: path, matcher: claudeHookMatcher, command: "/tmp/deptrust", args: []string{"hook", "shell"}})
+	if err != nil || !changed {
+		t.Fatalf("changed = %v, err = %v", changed, err)
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"limit": 9007199254740993`, `"ratio": 1.50`} {
+		if !bytes.Contains(contents, []byte(want)) {
+			t.Fatalf("rewritten config lost %s:\n%s", want, contents)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0644 {
+			t.Fatalf("mode = %v, want the existing 0644", info.Mode().Perm())
+		}
+	}
+}
+
+func TestReconcileHookCreatesPrivateConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no permission bits")
+	}
+	path := filepath.Join(t.TempDir(), ".claude", "settings.json")
+	if _, err := reconcileHook(hookTarget{path: path, matcher: claudeHookMatcher, command: "/tmp/deptrust", args: []string{"hook", "shell"}}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("mode = %v, want 0600 for a new file", info.Mode().Perm())
 	}
 }
 
