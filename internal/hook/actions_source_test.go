@@ -1,0 +1,139 @@
+package hook
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/clidey/deptrust/internal/app"
+	"github.com/clidey/deptrust/internal/sourcetest"
+)
+
+// step is one workflow step that uses ref (owner/repo@version).
+func step(ref string) string {
+	return "      - uses: " + ref + "\n"
+}
+
+func TestRemoteHost(t *testing.T) {
+	for url, want := range map[string]string{
+		"https://github.com/clidey/whodb-ee.git":   "github.com",
+		"git@github.com:clidey/whodb-ee.git":       "github.com",
+		"ssh://git@GitHub.com/clidey/whodb-ee":     "github.com",
+		"https://token@github.com/clidey/repo":     "github.com",
+		"https://github.example.com/team/repo.git": "github.example.com",
+		"git@github.example.com:team/repo.git":     "github.example.com",
+		"/srv/git/repo.git":                        "",
+		"file:///srv/git/repo.git":                 "",
+		"":                                         "",
+	} {
+		if got := remoteHost(url); got != want {
+			t.Errorf("remoteHost(%q) = %q, want %q", url, got, want)
+		}
+	}
+}
+
+func TestParseHookInputSkipsActionsTheFileAlreadyHas(t *testing.T) {
+	dir := t.TempDir()
+	workflow := filepath.Join(dir, "ci.yml")
+	existing := "jobs:\n  test:\n    steps:\n" + step("actions/checkout@v7.0.1")
+	if err := os.WriteFile(workflow, []byte(existing), 0600); err != nil {
+		t.Fatal(err)
+	}
+	encode := func(value any) json.RawMessage {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	added := step("actions/checkout@v7.0.1") + step("actions/setup-go@v6.1.0")
+	for name, input := range map[string]map[string]json.RawMessage{
+		"edit":  {"file_path": encode(workflow), "old_string": encode("jobs:"), "new_string": encode("jobs:\n" + added)},
+		"write": {"file_path": encode(workflow), "content": encode(existing + added)},
+		"multi-edit of a new file": {"file_path": encode(filepath.Join(dir, "new.yml")), "edits": encode([]map[string]string{
+			{"old_string": existing, "new_string": existing + added},
+		})},
+	} {
+		got, err := ParseHookInput(hookInput{ToolInput: input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Only what the change adds is checked.
+		if len(got) != 1 || got[0] != (packageRequest{Ecosystem: "github-actions", Name: "actions/setup-go", Version: "v6.1.0"}) {
+			t.Fatalf("%s: %#v", name, got)
+		}
+	}
+	// A new version of a reference the file has is a new dependency.
+	changed := map[string]json.RawMessage{
+		"file_path":  encode(workflow),
+		"old_string": encode(existing),
+		"new_string": encode(strings.Replace(existing, "v7.0.1", "v7.0.2", 1)),
+	}
+	got, err := ParseHookInput(hookInput{ToolInput: changed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRequests(t, got, []packageRequest{{Ecosystem: "github-actions", Name: "actions/checkout", Version: "v7.0.2"}})
+}
+
+// repository makes a git repository whose origin is url and returns a workflow path in it.
+func repository(t *testing.T, url string) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git required")
+	}
+	dir := t.TempDir()
+	for _, args := range [][]string{{"init", "-q", dir}, {"-C", dir, "remote", "add", "origin", url}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	return filepath.Join(dir, ".github", "workflows", "ci.yml")
+}
+
+func TestActionsHostComesFromTheWorkflowRepository(t *testing.T) {
+	for url, want := range map[string]string{
+		"https://github.com/clidey/whodb-ee.git": "github.com",
+		"git@github.example.com:team/repo.git":   "github.example.com",
+	} {
+		path := repository(t, url)
+		if got := actionsHost(context.Background(), workflowDir(hookInput{ToolInput: map[string]json.RawMessage{
+			"file_path": json.RawMessage(`"` + path + `"`),
+		}})); got != want {
+			t.Errorf("%s: host %q, want %q", url, got, want)
+		}
+	}
+	if got := actionsHost(context.Background(), t.TempDir()); got != "" {
+		t.Errorf("a directory outside any repository has host %q", got)
+	}
+}
+
+func TestHookActionsOutsideGitHubComStopBeforeLookup(t *testing.T) {
+	sourcetest.Guard(t)
+	for _, url := range []string{"https://github.example.com/team/repo.git", "git@github.example.com:team/repo.git", ""} {
+		path := filepath.Join(t.TempDir(), "ci.yml")
+		if url != "" {
+			path = repository(t, url)
+		}
+		input := map[string]any{"cwd": filepath.Dir(path), "tool_input": map[string]string{
+			"file_path": path,
+			"content":   "jobs:\n  test:\n    steps:\n" + step("company/secret-action@v1.0.0"),
+		}}
+		encoded, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := RunShell(context.Background(), app.New(), bytes.NewReader(encoded), &out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), `"deny"`) || !strings.Contains(out.String(), "github.com origin") {
+			t.Fatalf("%q: %s", url, out.String())
+		}
+	}
+}

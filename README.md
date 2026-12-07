@@ -401,7 +401,7 @@ pnpx @clidey/deptrust@latest install --all
 
 `--all` installs the binary, registers Codex MCP when the `codex` CLI is available, installs the Codex skill fallback, registers Claude Code MCP when the `claude` CLI is available, and installs the Codex and Claude Code dependency safety hooks.
 
-The hooks are `PreToolUse` hooks. They check package install commands before they run, and they also check GitHub Actions added to workflow files through agent file-edit tools. A hook blocks the tool call when deptrust returns `review`, `block`, or `unknown`. The installer writes user-level hook config only: `~/.codex/hooks.json` for Codex and `~/.claude/settings.json` for Claude Code.
+The hooks are `PreToolUse` hooks. They check package install commands before they run, and they also check GitHub Actions added to workflow files through agent file-edit tools. An action reference the edited file already has, at the same version, is kept rather than added and is not checked again. Without `source_context`, a hook checks GitHub Actions only for a workflow whose repository's git `origin` is on github.com, where `owner/repo@ref` resolves; in any other repository, or outside one, it refuses the change, because the reference may resolve on a GitHub Enterprise server. A hook blocks the tool call when deptrust returns `review`, `block`, or `unknown`. The installer writes user-level hook config only: `~/.codex/hooks.json` for Codex and `~/.claude/settings.json` for Claude Code.
 
 Install inspection accepts a deliberately simple format: one standalone command
 with literal package names and versions, such as `pnpm add @scope/pkg@1.2.3`,

@@ -71,6 +71,11 @@ func RunShell(ctx context.Context, service app.App, in io.Reader, out io.Writer)
 				query.ProjectDir = input.Cwd
 			case models.EcosystemGo:
 				// GOPRIVATE is read by the app independently of project targeting.
+			case models.EcosystemGitHubActions:
+				// The workflow's repository decides where the reference resolves.
+				if host := actionsHost(ctx, workflowDir(input)); host != "github.com" {
+					return deny(out, "deptrust checks GitHub Actions for workflows in a github.com repository; this workflow's repository has no github.com origin, so the action's source cannot be confirmed. Pass source_context.source_file with the action repository's API JSON")
+				}
 			default:
 				return deny(out, "deptrust requires explicit source_context for this package manager; effective inherited sources cannot be inferred from cwd")
 			}
@@ -97,7 +102,13 @@ func ParseHookInput(input hookInput) ([]packageRequest, error) {
 		}
 		out = append(out, requests...)
 	}
-	out = append(out, parseGitHubActionsToolInput(input)...)
+	existing := existingActions(input)
+	for _, request := range parseGitHubActionsToolInput(input) {
+		// A reference the file already has is kept, not added.
+		if _, kept := existing[request]; !kept {
+			out = append(out, request)
+		}
+	}
 	return dedupeRequests(out), nil
 }
 
