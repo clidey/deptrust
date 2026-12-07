@@ -55,8 +55,8 @@ func TestParseHookInputSkipsActionsTheFileAlreadyHas(t *testing.T) {
 	for name, input := range map[string]map[string]json.RawMessage{
 		"edit":  {"file_path": encode(workflow), "old_string": encode("jobs:"), "new_string": encode("jobs:\n" + added)},
 		"write": {"file_path": encode(workflow), "content": encode(existing + added)},
-		"multi-edit of a new file": {"file_path": encode(filepath.Join(dir, "new.yml")), "edits": encode([]map[string]string{
-			{"old_string": existing, "new_string": existing + added},
+		"multi-edit": {"file_path": encode(workflow), "edits": encode([]map[string]string{
+			{"old_string": "jobs:", "new_string": "jobs:\n" + added},
 		})},
 	} {
 		got, err := ParseHookInput(hookInput{ToolInput: input})
@@ -66,6 +66,31 @@ func TestParseHookInputSkipsActionsTheFileAlreadyHas(t *testing.T) {
 		// Only what the change adds is checked.
 		if len(got) != 1 || got[0] != (packageRequest{Ecosystem: "github-actions", Name: "actions/setup-go", Version: "v6.1.0"}) {
 			t.Fatalf("%s: %#v", name, got)
+		}
+	}
+	// Text that is not in the file on disk proves nothing: not a new file, not an old_string,
+	// and not a later edit that matches what an earlier one added.
+	pinned := step("actions/checkout@v7.0.1")
+	for name, input := range map[string]map[string]json.RawMessage{
+		"new file": {"file_path": encode(filepath.Join(dir, "new.yml")), "edits": encode([]map[string]string{
+			{"old_string": pinned, "new_string": pinned + step("evil/action@v1.0.0")},
+		})},
+		"claimed old_string": {"file_path": encode(workflow), "old_string": encode(step("evil/action@v1.0.0")), "new_string": encode(step("evil/action@v1.0.0"))},
+		"chained edits": {"file_path": encode(workflow), "edits": encode([]map[string]string{
+			{"old_string": "jobs:", "new_string": "jobs:\n" + step("evil/action@v1.0.0")},
+			{"old_string": step("evil/action@v1.0.0"), "new_string": step("evil/action@v1.0.0")},
+		})},
+	} {
+		got, err := ParseHookInput(hookInput{ToolInput: input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, request := range got {
+			found = found || request.Name == "evil/action"
+		}
+		if !found {
+			t.Fatalf("%s: evil/action was not checked: %#v", name, got)
 		}
 	}
 	// A new version of a reference the file has is a new dependency.

@@ -2,7 +2,6 @@ package hook
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -72,48 +71,26 @@ func workflowDir(input hookInput) string {
 	return input.Cwd
 }
 
-// existingActions are the action references already in the text a tool call replaces:
-// the file it writes or edits, and every old_string it names. Keeping one of these is
-// not adding a dependency.
+// existingActions are the action references already in the file a tool call writes or
+// edits, as it is on disk. Keeping one of these is not adding a dependency. Only the file
+// counts: an edit's old_string is the caller's claim about the file, and a later edit in
+// the same call can match text an earlier edit added.
 func existingActions(input hookInput) map[packageRequest]struct{} {
 	existing := map[packageRequest]struct{}{}
-	add := func(text string) {
-		for _, request := range ParseGitHubActionsUses(text, false) {
-			existing[request] = struct{}{}
-		}
+	path := toolInputString(input.ToolInput, "file_path")
+	if !filepath.IsAbs(path) {
+		return existing
 	}
-	if path := toolInputString(input.ToolInput, "file_path"); filepath.IsAbs(path) {
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() <= 4<<20 {
-			if data, err := os.ReadFile(path); err == nil {
-				add(string(data))
-			}
-		}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 4<<20 {
+		return existing
 	}
-	var visit func(key string, raw json.RawMessage)
-	visit = func(key string, raw json.RawMessage) {
-		var text string
-		if json.Unmarshal(raw, &text) == nil {
-			if key == "old_string" {
-				add(text)
-			}
-			return
-		}
-		var list []json.RawMessage
-		if json.Unmarshal(raw, &list) == nil {
-			for _, item := range list {
-				visit(key, item)
-			}
-			return
-		}
-		var object map[string]json.RawMessage
-		if json.Unmarshal(raw, &object) == nil {
-			for nested, value := range object {
-				visit(strings.ToLower(nested), value)
-			}
-		}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return existing
 	}
-	for key, raw := range input.ToolInput {
-		visit(strings.ToLower(key), raw)
+	for _, request := range ParseGitHubActionsUses(string(data), false) {
+		existing[request] = struct{}{}
 	}
 	return existing
 }
