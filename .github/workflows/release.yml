@@ -85,7 +85,7 @@ jobs:
           package-manager-cache: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
       - name: Test
         run: go test ./...
@@ -130,7 +130,7 @@ jobs:
             dist/release-notes.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ steps.release.outputs.tag }}
           name: deptrust ${{ steps.release.outputs.tag }}
