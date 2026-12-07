@@ -62,13 +62,42 @@ func remoteHost(url string) string {
 	return strings.ToLower(rest[:end])
 }
 
-// workflowDir is the directory whose repository a tool call's workflow belongs to: the
-// edited file's directory when the tool names one, otherwise the hook's cwd.
-func workflowDir(input hookInput) string {
+// workflowDirs are the directories whose repositories a tool call's workflows belong to:
+// the edited file's directory, every file a patch changes, or else the hook's cwd. A patch
+// whose targets cannot be read yields none, and the caller refuses.
+func workflowDirs(input hookInput) []string {
 	if path := toolInputString(input.ToolInput, "file_path"); filepath.IsAbs(path) {
-		return filepath.Dir(path)
+		return []string{filepath.Dir(path)}
 	}
-	return input.Cwd
+	patch := toolInputString(input.ToolInput, "patch")
+	if patch == "" {
+		patch = toolInputString(input.ToolInput, "input")
+	}
+	if patch == "" {
+		return []string{input.Cwd}
+	}
+	var dirs []string
+	for _, line := range strings.Split(patch, "\n") {
+		line = strings.TrimSpace(line)
+		var target string
+		for _, prefix := range []string{"*** Update File: ", "*** Add File: ", "*** Move to: ", "+++ b/", "+++ "} {
+			if rest, found := strings.CutPrefix(line, prefix); found {
+				target = strings.TrimSpace(rest)
+				break
+			}
+		}
+		if target == "" || target == "/dev/null" {
+			continue
+		}
+		if !filepath.IsAbs(target) {
+			if !filepath.IsAbs(input.Cwd) {
+				return nil
+			}
+			target = filepath.Join(input.Cwd, target)
+		}
+		dirs = append(dirs, filepath.Dir(target))
+	}
+	return dirs
 }
 
 // existingActions are the action references already in the file a tool call writes or

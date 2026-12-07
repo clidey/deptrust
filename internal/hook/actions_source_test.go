@@ -127,9 +127,9 @@ func TestActionsHostComesFromTheWorkflowRepository(t *testing.T) {
 		"git@github.example.com:team/repo.git":   "github.example.com",
 	} {
 		path := repository(t, url)
-		if got := actionsHost(context.Background(), workflowDir(hookInput{ToolInput: map[string]json.RawMessage{
+		if got := actionsHost(context.Background(), workflowDirs(hookInput{ToolInput: map[string]json.RawMessage{
 			"file_path": json.RawMessage(`"` + path + `"`),
-		}})); got != want {
+		}})[0]); got != want {
 			t.Errorf("%s: host %q, want %q", url, got, want)
 		}
 	}
@@ -160,5 +160,50 @@ func TestHookActionsOutsideGitHubComStopBeforeLookup(t *testing.T) {
 		if !strings.Contains(out.String(), `"deny"`) || !strings.Contains(out.String(), "github.com origin") {
 			t.Fatalf("%q: %s", url, out.String())
 		}
+	}
+}
+
+func TestPatchTargetsDecideTheRepository(t *testing.T) {
+	public := repository(t, "https://github.com/clidey/public.git")
+	enterprise := repository(t, "git@github.example.com:team/repo.git")
+	cwd := filepath.Dir(filepath.Dir(filepath.Dir(public)))
+	encode := func(value string) json.RawMessage {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	added := "+" + step("company/secret-action@v1.0.0")
+	for name, test := range map[string]struct {
+		patch string
+		dirs  int
+	}{
+		"relative target in cwd":    {"*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n" + added + "*** End Patch\n", 1},
+		"absolute target elsewhere": {"*** Begin Patch\n*** Update File: " + enterprise + "\n" + added + "*** End Patch\n", 1},
+		"unified diff":              {"--- a/ci.yml\n+++ b/.github/workflows/ci.yml\n" + added, 1},
+		"no target":                 {added, 0},
+	} {
+		dirs := workflowDirs(hookInput{Cwd: cwd, ToolInput: map[string]json.RawMessage{"patch": encode(test.patch)}})
+		if len(dirs) != test.dirs {
+			t.Fatalf("%s: dirs %v", name, dirs)
+		}
+	}
+	// A patch run from a github.com repository that changes a workflow in another one is
+	// judged by the other one.
+	sourcetest.Guard(t)
+	input := map[string]any{"cwd": cwd, "tool_input": map[string]string{
+		"patch": "*** Begin Patch\n*** Update File: " + enterprise + "\n" + added + "*** End Patch\n",
+	}}
+	encoded, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := RunShell(context.Background(), app.New(), bytes.NewReader(encoded), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "github.com origin") {
+		t.Fatal(out.String())
 	}
 }
