@@ -99,17 +99,6 @@ func anyDynamic(args []shellWord) bool {
 }
 
 func gitIsData(args []shellWord) bool {
-	// Only a commit or tag message may be computed (git commit -m "$(cat
-	// <<'EOF' ...)"); any other expanded word could be an option.
-	for k, w := range args {
-		if !w.dynamic {
-			continue
-		}
-		message := k > 0 && oneOf(args[k-1].text, "-m", "--message", "-F", "--file") && !args[k-1].dynamic
-		if !message && !strings.HasPrefix(w.text, "--message=") {
-			return false
-		}
-	}
 	i := 0
 	for i < len(args) && strings.HasPrefix(args[i].text, "-") {
 		switch t := args[i].text; {
@@ -124,9 +113,29 @@ func gitIsData(args []shellWord) bool {
 	if i >= len(args) {
 		return true
 	}
+	for _, w := range args[:i+1] {
+		if w.dynamic {
+			return false // a computed global option or subcommand
+		}
+	}
 	sub, rest := args[i].text, args[i+1:]
 	if !gitSafeCommands[sub] {
 		return false // aliases, submodule foreach, bisect run, rebase -x, ...
+	}
+	// Only a message given with -m or --message may be computed (git commit
+	// -m "$(cat <<'EOF' ...)"), and only where -m means a message. Any other
+	// expanded word could be an option; -F would read a file.
+	messages := oneOf(sub, "commit", "tag", "merge") ||
+		sub == "stash" && len(rest) > 0 && oneOf(rest[0].text, "push", "save")
+	for k, w := range rest {
+		if !w.dynamic {
+			continue
+		}
+		afterFlag := k > 0 && oneOf(rest[k-1].text, "-m", "--message") && !rest[k-1].dynamic
+		attached := strings.HasPrefix(w.text, "--message=") || strings.HasPrefix(w.text, "-m")
+		if !messages || !afterFlag && !attached {
+			return false
+		}
 	}
 	if longOptionPrefixOf(rest, gitExecOptions...) {
 		return false
@@ -340,24 +349,199 @@ var fileWriters = set("tee", "cp", "mv", "ln", "install", "rsync", "dd", "curl",
 	"bsdtar", "gtar", "patch", "sed", "perl", "awk", "gawk")
 
 // writtenPaths returns the paths a file writer may write: its path arguments
-// and option values (-o x, of=x). sed, perl and awk write only in place. URLs
-// are skipped; what curl -O names after one is caught by the cwd check.
-func writtenPaths(name string, args []shellWord) []string {
+// and option values (-o x, of=x). sed, perl and awk write only in place.
+// computed is true when a target is not literal ($OUT, *.sh, $(...)), so its
+// location cannot be checked. For curl and wget only output options name
+// files; URLs are not targets unless -O names the file after a computed URL.
+func writtenPaths(name string, args []shellWord) (paths []string, computed bool) {
 	if !writes(name, args) {
-		return nil
+		return nil, false
 	}
-	var out []string
+	if oneOf(name, "curl", "wget") {
+		return downloadPaths(name, args)
+	}
 	for _, w := range args {
 		t := w.text
 		if _, value, ok := strings.Cut(t, "="); ok && strings.HasPrefix(t, "-") || strings.HasPrefix(t, "of=") {
 			t = value
 		}
+		if w.dynamic {
+			return nil, true
+		}
 		if t == "" || strings.Contains(t, "://") || strings.HasPrefix(t, "-") && !strings.Contains(t, "/") {
 			continue
 		}
-		out = append(out, t)
+		paths = append(paths, t)
 	}
-	return out
+	return paths, false
+}
+
+func downloadPaths(name string, args []shellWord) (paths []string, computed bool) {
+	valueOptions := []string{"--output", "--output-dir", "--output-document", "--directory-prefix"}
+	short := "o"
+	if name == "wget" {
+		short = "OP"
+	}
+	remoteName := false
+	var dynamicURL bool
+	// A config file or wgetrc command can name the output file itself.
+	hidden := "K"
+	if name == "wget" {
+		hidden = "ei"
+	}
+	if shortOptionHas(args, []byte(hidden)...) || longOptionPrefixOf(args, "--config", "--execute", "--input-file") {
+		return nil, true
+	}
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		t := w.text
+		var value *shellWord
+		switch {
+		case strings.HasPrefix(t, "--"):
+			option, v, hasValue := strings.Cut(t, "=")
+			for _, o := range valueOptions {
+				if len(option) > 2 && strings.HasPrefix(o, option) {
+					if hasValue {
+						value = &shellWord{text: v, dynamic: w.dynamic}
+					} else if i+1 < len(args) {
+						i++
+						value = &args[i]
+					}
+				}
+			}
+			if len(option) > 3 && strings.HasPrefix("--remote-name-all", option) {
+				remoteName = true
+			}
+		case len(t) > 1 && t[0] == '-':
+			if name == "curl" && strings.ContainsAny(t[1:], "OJ") {
+				remoteName = true
+			}
+			if j := strings.IndexAny(t[1:], short); j >= 0 {
+				if rest := t[j+2:]; rest != "" {
+					value = &shellWord{text: rest, dynamic: w.dynamic}
+				} else if i+1 < len(args) {
+					i++
+					value = &args[i]
+				}
+			}
+		default:
+			if w.dynamic {
+				dynamicURL = true
+			}
+		}
+		if value != nil {
+			if value.dynamic {
+				return nil, true
+			}
+			paths = append(paths, value.text)
+		}
+	}
+	// curl -O and plain wget name the file after the URL.
+	if dynamicURL && (remoteName || name == "wget" && len(paths) == 0) {
+		return nil, true
+	}
+	return paths, false
+}
+
+// gitWritesExecutableLocation reports git subcommands that write tracked
+// content to a path given on the command line (git checkout ref --
+// .husky/pre-commit, git mv x bin/y, git clone url bin/x) when that path is
+// an executable location. git add and other index-only commands do not.
+func gitWritesExecutableLocation(args []shellWord) bool {
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i].text, "-") {
+		if oneOf(args[i].text, "-C", "-c", "--git-dir", "--work-tree", "--namespace") {
+			i++
+		}
+		i++
+	}
+	if i >= len(args) || !oneOf(args[i].text, "checkout", "restore", "mv", "clone", "worktree", "archive", "show", "cat-file") {
+		return false
+	}
+	for _, w := range args[i+1:] {
+		t := w.text
+		if _, value, ok := strings.Cut(t, "="); ok && strings.HasPrefix(t, "-") {
+			t = value // --output=.git/hooks/x
+		}
+		if !strings.Contains(t, "://") && executableLocation(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// extraction reports commands that write files whose names and contents come
+// from an archive or patch: tar -x, unzip, patch, rsync, git apply and git am.
+// The destination must be explicit and literal; dest is "" when it is not.
+func extraction(name string, args []shellWord) (dest shellWord, extracts bool) {
+	valueOf := func(shortFlag string, long ...string) (shellWord, bool) {
+		for i, w := range args {
+			t := w.text
+			if t == shortFlag && i+1 < len(args) {
+				return args[i+1], true
+			}
+			if shortFlag != "" && strings.HasPrefix(t, shortFlag) && len(t) > len(shortFlag) && !strings.HasPrefix(t, "--") {
+				return shellWord{text: t[len(shortFlag):], literal: w.literal, dynamic: w.dynamic}, true
+			}
+			option, v, hasValue := strings.Cut(t, "=")
+			for _, l := range long {
+				if len(option) > 2 && strings.HasPrefix(l, option) {
+					if hasValue {
+						return shellWord{text: v, literal: w.literal, dynamic: w.dynamic}, true
+					}
+					if i+1 < len(args) {
+						return args[i+1], true
+					}
+				}
+			}
+		}
+		return shellWord{}, false
+	}
+	switch name {
+	case "tar", "bsdtar", "gtar":
+		bundle := len(args) > 0 && !strings.HasPrefix(args[0].text, "-") && strings.Contains(args[0].text, "x")
+		if !bundle && !shortOptionHas(args, 'x') && !longOptionPrefixOf(args, "--extract", "--get") {
+			return shellWord{}, false
+		}
+		d, _ := valueOf("-C", "--directory", "--cd")
+		return d, true
+	case "unzip":
+		if shortOptionHas(args, 'l', 't', 'v', 'Z', 'p', 'z') {
+			return shellWord{}, false // lists, tests or prints
+		}
+		d, _ := valueOf("-d")
+		return d, true
+	case "patch":
+		if longOptionPrefixOf(args, "--dry-run") {
+			return shellWord{}, false
+		}
+		d, _ := valueOf("-d", "--directory")
+		return d, true
+	case "rsync":
+		sub := positionals(args)
+		if len(sub) < 2 {
+			return shellWord{}, true
+		}
+		for i := len(args) - 1; i >= 0; i-- {
+			if args[i].text == sub[len(sub)-1] {
+				return args[i], true
+			}
+		}
+		return shellWord{}, true
+	case "git":
+		i := 0
+		for i < len(args) && strings.HasPrefix(args[i].text, "-") {
+			if oneOf(args[i].text, "-C", "-c", "--git-dir", "--work-tree", "--namespace") {
+				i++
+			}
+			i++
+		}
+		if i < len(args) && oneOf(args[i].text, "apply", "am") &&
+			!longOptionPrefixOf(args, "--check", "--stat", "--numstat", "--summary", "--show-current-patch", "--abort", "--skip", "--quit") {
+			return shellWord{}, true // writes into the work tree, wherever the patch says
+		}
+	}
+	return shellWord{}, false
 }
 
 // writes reports a file writer that writes files in this use.

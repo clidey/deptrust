@@ -400,6 +400,11 @@ func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool, input s
 		}
 	}
 	for _, target := range c.outputs {
+		if target.dynamic {
+			// > $OUT, > *.sh, > $(...): where it lands cannot be checked.
+			e.fail(plantReason)
+			return dir, false
+		}
 		if fileOutput(target) && !e.noteWrite(target.text, dir) {
 			return dir, false
 		}
@@ -436,10 +441,29 @@ func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool, input s
 				}
 			}
 		}
-		for _, p := range writtenPaths(name, words[1:]) {
+		if name == "git" && gitWritesExecutableLocation(words[1:]) {
+			e.fail(plantReason)
+			return dir, false
+		}
+		paths, computed := writtenPaths(name, words[1:])
+		if computed {
+			e.fail(plantReason) // cp x "$DEST", tee $(...)
+			return dir, false
+		}
+		for _, p := range paths {
 			if !e.noteWrite(p, dir) { // cp x .git/hooks/pre-commit, curl -o bin/tool
 				return dir, false
 			}
+		}
+		if dest, extracts := extraction(name, words[1:]); extracts {
+			// Archive and patch contents name their own files, which the hook
+			// cannot see: only an explicit, literal destination outside
+			// executable locations is accepted, and the command stays indirect.
+			if dest.text == "" || dest.dynamic || !e.noteWrite(dest.text, dir) {
+				e.fail(plantReason)
+				return dir, false
+			}
+			e.indirect = true
 		}
 		switch {
 		case oneOf(name, "command", "builtin", "exec", "nohup", "time", "!", "noglob", "nocorrect"):
