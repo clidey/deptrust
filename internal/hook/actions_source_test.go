@@ -240,3 +240,25 @@ func TestEveryWrittenFileDecidesTheRepository(t *testing.T) {
 		t.Fatalf("a nested patch that names no file still yielded %v", dirs)
 	}
 }
+
+func TestPatchHeadersAreReadLikeTheirConsumers(t *testing.T) {
+	for name, test := range map[string]struct {
+		patch   string
+		targets []string
+		ok      bool
+	}{
+		"indented apply_patch header": {"*** Begin Patch\n  *** Update File: ci.yml\n*** End Patch\n", []string{"ci.yml"}, true},
+		"apply_patch name is literal": {"*** Update File: \"ci.yml\"\n", nil, false},
+		"unknown apply_patch header":  {"*** Rename File: ci.yml\n", nil, false},
+		"delete needs no target":      {"*** Delete File: old.yml\n", nil, true},
+		"git-quoted unified name":     {"+++ \"b/c\\303\\251.yml\"\n", []string{"c\u00e9.yml"}, true},
+		"bad git quoting":             {"+++ \"b/unterminated\n", nil, false},
+		"unified timestamp":           {"+++ b/ci.yml\t2026-12-07 10:00\n", []string{"ci.yml"}, true},
+		"new file from /dev/null":     {"--- /dev/null\n+++ b/ci.yml\n", []string{"ci.yml"}, true},
+	} {
+		targets, ok := patchTargets(test.patch)
+		if ok != test.ok || strings.Join(targets, ",") != strings.Join(test.targets, ",") {
+			t.Errorf("%s: %v %v, want %v %v", name, targets, ok, test.targets, test.ok)
+		}
+	}
+}

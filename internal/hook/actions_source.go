@@ -93,8 +93,8 @@ func workflowDirs(input hookInput) []string {
 				unresolved = unresolved || !resolve(text)
 			case "patch":
 				patches++
-				targets := patchTargets(text)
-				if len(targets) == 0 && len(ParseGitHubActionsUses(text, true)) > 0 {
+				targets, understood := patchTargets(text)
+				if !understood || (len(targets) == 0 && len(ParseGitHubActionsUses(text, true)) > 0) {
 					unresolved = true
 				}
 				for _, target := range targets {
@@ -130,36 +130,60 @@ func workflowDirs(input hookInput) []string {
 }
 
 // patchTargets are the files a patch writes, in the apply_patch format and in unified
-// diffs, with git's quoting and a/ b/ prefixes removed.
-func patchTargets(patch string) []string {
-	var targets []string
+// diffs. ok is false when a header is not one it understands: the caller then refuses
+// rather than judge the patch by another repository.
+func patchTargets(patch string) (targets []string, ok bool) {
 	for _, line := range strings.Split(patch, "\n") {
-		line = strings.TrimRight(line, "\r")
-		var target string
-		unified := false
-		for _, prefix := range []string{"*** Update File: ", "*** Add File: ", "*** Move to: ", "+++ "} {
-			if rest, found := strings.CutPrefix(line, prefix); found {
-				target, unified = strings.TrimSpace(rest), prefix == "+++ "
-				break
+		trimmed := strings.TrimSpace(line)
+		// apply_patch headers, matched as apply_patch matches them: trimmed, names literal.
+		if strings.HasPrefix(trimmed, "*** ") {
+			matched := false
+			for _, prefix := range []string{"*** Update File:", "*** Add File:", "*** Move to:"} {
+				if rest, found := strings.CutPrefix(trimmed, prefix); found {
+					target := strings.TrimSpace(rest)
+					if target == "" || strings.ContainsAny(target, "\"\t") {
+						return nil, false
+					}
+					targets, matched = append(targets, target), true
+					break
+				}
 			}
-		}
-		if target == "" {
+			if !matched && !oneOfPrefix(trimmed, "*** Begin Patch", "*** End Patch", "*** End of File", "*** Delete File:") {
+				return nil, false
+			}
 			continue
 		}
-		if unquoted, err := strconv.Unquote(target); err == nil && strings.HasPrefix(target, "\"") {
+		// Unified diff: git quotes unusual names and prefixes b/; a timestamp may follow a tab.
+		rest, found := strings.CutPrefix(strings.TrimRight(line, "\r"), "+++ ")
+		if !found {
+			continue
+		}
+		target, _, _ := strings.Cut(strings.TrimSpace(rest), "\t")
+		if strings.HasPrefix(target, "\"") {
+			unquoted, err := strconv.Unquote(target)
+			if err != nil {
+				return nil, false
+			}
 			target = unquoted
 		}
-		if unified {
-			// A timestamp may follow the name after a tab.
-			target, _, _ = strings.Cut(target, "\t")
-			if target == "/dev/null" {
-				continue
-			}
-			target = strings.TrimPrefix(target, "b/")
+		if target == "/dev/null" {
+			continue
 		}
-		targets = append(targets, target)
+		if target == "" || strings.Contains(target, "\"") {
+			return nil, false
+		}
+		targets = append(targets, strings.TrimPrefix(target, "b/"))
 	}
-	return targets
+	return targets, true
+}
+
+func oneOfPrefix(value string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(value, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // existingActions are the action references already in the file a tool call writes or
