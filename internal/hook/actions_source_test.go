@@ -181,8 +181,8 @@ func TestPatchTargetsDecideTheRepository(t *testing.T) {
 	}{
 		"relative target in cwd":    {"*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n" + added + "*** End Patch\n", 1},
 		"absolute target elsewhere": {"*** Begin Patch\n*** Update File: " + enterprise + "\n" + added + "*** End Patch\n", 1},
-		"unified diff":              {"--- a/ci.yml\n+++ b/.github/workflows/ci.yml\n" + added, 1},
-		"git-quoted unified diff":   {"--- a/ci.yml\n+++ \"b/.github/workflows/c\\303\\251.yml\"\n" + added, 1},
+		"unified diff":              {"--- a/ci.yml\n+++ b/.github/workflows/ci.yml\n" + added, 2},
+		"git-quoted unified diff":   {"--- a/ci.yml\n+++ \"b/.github/workflows/c\\303\\251.yml\"\n" + added, 2},
 		"no target":                 {added, 0},
 	} {
 		dirs := workflowDirs(hookInput{Cwd: cwd, ToolInput: map[string]json.RawMessage{"patch": encode(test.patch)}})
@@ -247,14 +247,21 @@ func TestPatchHeadersAreReadLikeTheirConsumers(t *testing.T) {
 		targets []string
 		ok      bool
 	}{
-		"indented apply_patch header": {"*** Begin Patch\n  *** Update File: ci.yml\n*** End Patch\n", []string{"ci.yml"}, true},
-		"apply_patch name is literal": {"*** Update File: \"ci.yml\"\n", nil, false},
-		"unknown apply_patch header":  {"*** Rename File: ci.yml\n", nil, false},
-		"delete needs no target":      {"*** Delete File: old.yml\n", nil, true},
-		"git-quoted unified name":     {"+++ \"b/c\\303\\251.yml\"\n", []string{"c\u00e9.yml"}, true},
-		"bad git quoting":             {"+++ \"b/unterminated\n", nil, false},
-		"unified timestamp":           {"+++ b/ci.yml\t2026-12-07 10:00\n", []string{"ci.yml"}, true},
-		"new file from /dev/null":     {"--- /dev/null\n+++ b/ci.yml\n", []string{"ci.yml"}, true},
+		"indented apply_patch header":    {"*** Begin Patch\n  *** Update File: ci.yml\n*** End Patch\n", []string{"ci.yml"}, true},
+		"apply_patch name is literal":    {"*** Update File: \"ci.yml\"\n", nil, false},
+		"apply_patch name with spaces":   {"*** Update File:  ci.yml\n", nil, false},
+		"apply_patch marker without gap": {"*** Update File:ci.yml\n", nil, false},
+		"unknown apply_patch header":     {"*** Rename File: ci.yml\n", nil, false},
+		"delete names its file":          {"*** Delete File: old.yml\n", []string{"old.yml"}, true},
+		"parent step":                    {"*** Update File: ../other/ci.yml\n", nil, false},
+		"git diff, both names":           {"diff --git a/x.yml b/y.yml\n--- a/x.yml\n+++ b/y.yml\n", []string{"x.yml", "y.yml", "x.yml", "y.yml"}, true},
+		"git-quoted unified name":        {"+++ \"b/c\\303\\251.yml\"\n", []string{"c\u00e9.yml"}, true},
+		"bad git quoting":                {"+++ \"b/unterminated\n", nil, false},
+		"unified without b/":             {"+++ ci.yml\n", nil, false},
+		"unified absolute":               {"+++ b//etc/ci.yml\n", nil, false},
+		"unified timestamp":              {"+++ b/ci.yml\t2026-12-07 10:00\n", []string{"ci.yml"}, true},
+		"new file from /dev/null":        {"--- /dev/null\n+++ b/ci.yml\n", []string{"ci.yml"}, true},
+		"rename":                         {"rename from a.yml\nrename to b.yml\n", []string{"a.yml", "b.yml"}, true},
 	} {
 		targets, ok := patchTargets(test.patch)
 		if ok != test.ok || strings.Join(targets, ",") != strings.Join(test.targets, ",") {

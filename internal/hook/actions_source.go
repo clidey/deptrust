@@ -129,61 +129,87 @@ func workflowDirs(input hookInput) []string {
 	return dirs
 }
 
-// patchTargets are the files a patch writes, in the apply_patch format and in unified
-// diffs. ok is false when a header is not one it understands: the caller then refuses
-// rather than judge the patch by another repository.
+// patchTargets are the files a patch touches, in the apply_patch format and in unified
+// diffs. Every header that names a file counts, so the caller checks each repository. ok
+// is false when a header is not one it understands, or names a file unclearly: the caller
+// then refuses rather than judge the patch by another repository.
 func patchTargets(patch string) (targets []string, ok bool) {
 	for _, line := range strings.Split(patch, "\n") {
+		line = strings.TrimRight(line, "\r")
 		trimmed := strings.TrimSpace(line)
-		// apply_patch headers, matched as apply_patch matches them: trimmed, names literal.
 		if strings.HasPrefix(trimmed, "*** ") {
+			// apply_patch: exact markers, the name taken as written.
 			matched := false
-			for _, prefix := range []string{"*** Update File:", "*** Add File:", "*** Move to:"} {
-				if rest, found := strings.CutPrefix(trimmed, prefix); found {
-					target := strings.TrimSpace(rest)
-					if target == "" || strings.ContainsAny(target, "\"\t") {
+			for _, prefix := range []string{"*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "} {
+				if name, found := strings.CutPrefix(trimmed, prefix); found {
+					if !plainName(name) {
 						return nil, false
 					}
-					targets, matched = append(targets, target), true
+					targets, matched = append(targets, name), true
 					break
 				}
 			}
-			if !matched && !oneOfPrefix(trimmed, "*** Begin Patch", "*** End Patch", "*** End of File", "*** Delete File:") {
+			if !matched && trimmed != "*** Begin Patch" && trimmed != "*** End Patch" && trimmed != "*** End of File" {
 				return nil, false
 			}
 			continue
 		}
-		// Unified diff: git quotes unusual names and prefixes b/; a timestamp may follow a tab.
-		rest, found := strings.CutPrefix(strings.TrimRight(line, "\r"), "+++ ")
-		if !found {
-			continue
-		}
-		target, _, _ := strings.Cut(strings.TrimSpace(rest), "\t")
-		if strings.HasPrefix(target, "\"") {
-			unquoted, err := strconv.Unquote(target)
-			if err != nil {
+		var names []string
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			fields := strings.Fields(strings.TrimPrefix(line, "diff --git "))
+			if len(fields) != 2 {
 				return nil, false
 			}
-			target = unquoted
-		}
-		if target == "/dev/null" {
+			names = fields
+		case strings.HasPrefix(line, "--- "), strings.HasPrefix(line, "+++ "):
+			name, _, _ := strings.Cut(strings.TrimSpace(line[4:]), "\t")
+			if name == "/dev/null" {
+				continue
+			}
+			names = []string{name}
+		case strings.HasPrefix(line, "rename from "), strings.HasPrefix(line, "rename to "),
+			strings.HasPrefix(line, "copy from "), strings.HasPrefix(line, "copy to "):
+			_, name, _ := strings.Cut(line, " ")
+			_, name, _ = strings.Cut(name, " ")
+			names = []string{"b/" + name}
+		default:
 			continue
 		}
-		if target == "" || strings.Contains(target, "\"") {
-			return nil, false
+		for _, name := range names {
+			if strings.HasPrefix(name, "\"") {
+				unquoted, err := strconv.Unquote(name)
+				if err != nil {
+					return nil, false
+				}
+				name = unquoted
+			}
+			// git writes a/ and b/ before every name; anything else is not a git diff.
+			rest, found := strings.CutPrefix(name, "a/")
+			if !found {
+				rest, found = strings.CutPrefix(name, "b/")
+			}
+			if !found || !plainName(rest) || filepath.IsAbs(rest) {
+				return nil, false
+			}
+			targets = append(targets, rest)
 		}
-		targets = append(targets, strings.TrimPrefix(target, "b/"))
 	}
 	return targets, true
 }
 
-func oneOfPrefix(value string, prefixes ...string) bool {
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(value, prefix) {
-			return true
+// plainName reports whether a file name in a patch is unambiguous: not empty, no surrounding
+// space, quotes, control characters or parent-directory steps.
+func plainName(name string) bool {
+	if name == "" || strings.TrimSpace(name) != name || strings.ContainsAny(name, "\"\t\n\r\x00") {
+		return false
+	}
+	for _, part := range strings.Split(filepath.ToSlash(name), "/") {
+		if part == ".." {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // existingActions are the action references already in the file a tool call writes or
