@@ -36,6 +36,32 @@ func TestSimpleInstallLiteralRequests(t *testing.T) {
 		{"npm test", nil},
 		{"go test ./...", nil},
 		{"git status && git diff", nil},
+		// Redirections and pipes do not change what is installed, and each
+		// command of a chain is checked.
+		{"pnpm install 2>&1", nil},
+		{"pnpm add lodash 2>&1", []packageRequest{{"npm", "lodash", "latest"}}},
+		{"pnpm add lodash>out.log", []packageRequest{{"npm", "lodash", "latest"}}},
+		{"pnpm >out.log add lodash", []packageRequest{{"npm", "lodash", "latest"}}},
+		{"pnpm add lodash 2>&1 axios", []packageRequest{{"npm", "lodash", "latest"}, {"npm", "axios", "latest"}}},
+		{"pnpm add lodash && npm install axios", []packageRequest{{"npm", "lodash", "latest"}, {"npm", "axios", "latest"}}},
+		{"pnpm add lodash; npm install axios", []packageRequest{{"npm", "lodash", "latest"}, {"npm", "axios", "latest"}}},
+		{"pnpm add lodash\nnpm install axios", []packageRequest{{"npm", "lodash", "latest"}, {"npm", "axios", "latest"}}},
+		{"pnpm add lodash@4.17.21 2>&1 | tail -5", []packageRequest{{"npm", "lodash", "4.17.21"}}},
+		{"python -m pip install requests", []packageRequest{{"pypi", "requests", "latest"}}},
+		{"python3 -m pip install --target /tmp/site requests==2.32.3", []packageRequest{{"pypi", "requests", "2.32.3"}}},
+		{"npm isntall lodash@4.17.21", []packageRequest{{"npm", "lodash", "4.17.21"}}},
+		{"cargo update -p serde_json --precise 1.0.157", []packageRequest{{"cargo", "serde_json", "1.0.157"}}},
+		{"cargo update --package=serde_json@1.0.154 --precise=1.0.157", []packageRequest{{"cargo", "serde_json", "1.0.157"}}},
+		{"cargo update -p serde_json", []packageRequest{{"cargo", "serde_json", "latest"}}},
+		{"cargo update serde_json tokio", []packageRequest{{"cargo", "serde_json", "latest"}, {"cargo", "tokio", "latest"}}},
+		{"cargo update", nil},
+		{"cargo update --workspace --locked", nil},
+		{"go install golang.org/x/tools/gopls@v0.16.0", []packageRequest{{"go", "golang.org/x/tools/gopls", "v0.16.0"}}},
+		{"go install ./cmd/deptrust", nil},
+		{"echo $(pnpm add left-pad@1.3.0)", []packageRequest{{"npm", "left-pad", "1.3.0"}}},
+		{"bash -c 'pnpm add lodash@4.17.15'", []packageRequest{{"npm", "lodash", "4.17.15"}}},
+		{"sh <<'EOF'\npnpm add lodash@4.17.15\nEOF", []packageRequest{{"npm", "lodash", "4.17.15"}}},
+		{"time pnpm add lodash@4.17.21", []packageRequest{{"npm", "lodash", "4.17.21"}}},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
 			got, err := ParseInstallCommand(tc.command)
@@ -49,10 +75,7 @@ func TestSimpleInstallLiteralRequests(t *testing.T) {
 
 func TestSimpleInstallRetriesBeforeCheckingPackages(t *testing.T) {
 	for _, command := range []string{
-		"pnpm install 2>&1", "pnpm add lodash 2>&1", "pnpm add lodash>out.log",
-		"pnpm >out.log add lodash", "pnpm add lodash 2>&1 axios", "|& pnpm add lodash",
-		"pnpm add lodash && npm install axios", "cd project && pnpm add lodash",
-		"pnpm add lodash; npm install axios", "pnpm add lodash\nnpm install axios",
+		"|& pnpm add lodash", "pnpm add lodash &&",
 		"pnpm add lodash\r\n", "pnpm add lodash\x00", "pnpm add lodash # comment",
 		"pnpm add $PACKAGE", "pnpm add ${PACKAGE}", "pnpm add $(echo lodash)",
 		"pnpm add `echo lodash`", "pnpm add %PACKAGE%", "pnpm add !PACKAGE!",
@@ -65,7 +88,7 @@ func TestSimpleInstallRetriesBeforeCheckingPackages(t *testing.T) {
 		"cargo add serde --features derive", "pip install -r requirements.txt",
 		"gem install rack puma", "bundle add rack --version", "dotnet add package Example --version",
 		"mvn -Pprivate dependency:get -Dartifact=company:secret:1.0.0",
-		"python -m pip install requests", "env npm install lodash", "npm.cmd install lodash",
+		"env npm install lodash", "npm.cmd install lodash",
 		"powershell -Command pnpm add lodash", "cmd /c npm install lodash",
 		"pnpm add " + strings.Repeat("a", 65536),
 	} {

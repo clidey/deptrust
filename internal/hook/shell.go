@@ -43,7 +43,7 @@ func RunShell(ctx context.Context, service app.App, in io.Reader, out io.Writer)
 		return nil
 	}
 
-	requests, err := ParseHookInput(input)
+	requests, err := parseHookRequests(input)
 	if err != nil {
 		return deny(out, err.Error())
 	}
@@ -58,17 +58,24 @@ func RunShell(ctx context.Context, service app.App, in io.Reader, out io.Writer)
 		query.NuGetConfig = input.SourceContext.NuGetConfig
 		query.BundlerLock = input.SourceContext.BundlerLock
 		query.SourceFile = input.SourceContext.SourceFile
-		if query.ProjectDir == "" && query.NuGetConfig == "" && query.BundlerLock == "" && query.SourceFile == "" && input.Cwd != "" {
-			if !filepath.IsAbs(input.Cwd) {
+		explicit := query.ProjectDir != "" || query.NuGetConfig != "" || query.BundlerLock != "" || query.SourceFile != ""
+		if !explicit && request.DirUnknown && query.Ecosystem != models.EcosystemGo {
+			return deny(out, unknownDirReason)
+		}
+		// The directory the command runs in: the hook cwd, changed by a
+		// leading cd or a directory option such as pnpm --dir.
+		dir := request.Dir
+		if !explicit && dir != "" {
+			if !filepath.IsAbs(dir) {
 				return deny(out, "deptrust requires an absolute hook cwd to check package sources")
 			}
 			switch query.Ecosystem {
 			case models.EcosystemNPM:
-				query.ProjectDir = input.Cwd
+				query.ProjectDir = dir
 			case models.EcosystemCargo:
-				query.ProjectDir = input.Cwd
+				query.ProjectDir = dir
 			case models.EcosystemNuGet:
-				query.ProjectDir = input.Cwd
+				query.ProjectDir = dir
 			case models.EcosystemGo:
 				// GOPRIVATE is read by the app independently of project targeting.
 			case models.EcosystemGitHubActions:
@@ -99,9 +106,21 @@ func RunShell(ctx context.Context, service app.App, in io.Reader, out io.Writer)
 }
 
 func ParseHookInput(input hookInput) ([]packageRequest, error) {
+	requests, err := parseHookRequests(input)
+	if err != nil {
+		return nil, err
+	}
 	var out []packageRequest
+	for _, request := range requests {
+		out = append(out, request.packageRequest)
+	}
+	return dedupeRequests(out), nil
+}
+
+func parseHookRequests(input hookInput) ([]hookRequest, error) {
+	var out []hookRequest
 	if command := toolInputString(input.ToolInput, "command"); command != "" {
-		requests, err := ParseInstallCommand(command)
+		requests, err := parseShellCommand(command, input.Cwd)
 		if err != nil {
 			return nil, err
 		}
@@ -111,14 +130,21 @@ func ParseHookInput(input hookInput) ([]packageRequest, error) {
 	for _, request := range parseGitHubActionsToolInput(input) {
 		// A reference the file already has is kept, not added.
 		if _, kept := existing[request]; !kept {
-			out = append(out, request)
+			out = append(out, hookRequest{packageRequest: request, Dir: input.Cwd})
 		}
 	}
-	return dedupeRequests(out), nil
+	seen := map[hookRequest]bool{}
+	var unique []hookRequest
+	for _, request := range out {
+		if !seen[request] {
+			seen[request] = true
+			unique = append(unique, request)
+		}
+	}
+	return unique, nil
 }
 
-func parseLiteralInstallCommand(command string) []packageRequest {
-	fields := strings.Fields(command)
+func parseLiteralInstallCommand(fields []string) []packageRequest {
 	if len(fields) == 0 {
 		return nil
 	}
@@ -263,14 +289,14 @@ func deny(out io.Writer, reason string) error {
 }
 
 func parseNPM(args []string) []packageRequest {
-	if len(args) == 0 || !oneOf(args[0], "install", "i", "add", "update") {
+	if len(args) == 0 || !installVerbs["npm"][args[0]] || args[0] == "ci" {
 		return nil
 	}
 	return parseNameSpecs("npm", args[1:])
 }
 
 func parsePNPM(args []string) []packageRequest {
-	if len(args) == 0 || !oneOf(args[0], "add", "install", "i", "update", "up") {
+	if len(args) == 0 || !oneOf(args[0], "add", "install", "i", "update", "up", "upgrade") {
 		return nil
 	}
 	return parseNameSpecs("npm", args[1:])
@@ -284,7 +310,7 @@ func parseYarn(args []string) []packageRequest {
 }
 
 func parseBun(args []string) []packageRequest {
-	if len(args) == 0 || !oneOf(args[0], "add", "install") {
+	if len(args) == 0 || !oneOf(args[0], "add", "a", "install", "i", "update") {
 		return nil
 	}
 	return parseNameSpecs("npm", args[1:])
