@@ -182,6 +182,7 @@ func TestPatchTargetsDecideTheRepository(t *testing.T) {
 		"relative target in cwd":    {"*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n" + added + "*** End Patch\n", 1},
 		"absolute target elsewhere": {"*** Begin Patch\n*** Update File: " + enterprise + "\n" + added + "*** End Patch\n", 1},
 		"unified diff":              {"--- a/ci.yml\n+++ b/.github/workflows/ci.yml\n" + added, 1},
+		"git-quoted unified diff":   {"--- a/ci.yml\n+++ \"b/.github/workflows/c\\303\\251.yml\"\n" + added, 1},
 		"no target":                 {added, 0},
 	} {
 		dirs := workflowDirs(hookInput{Cwd: cwd, ToolInput: map[string]json.RawMessage{"patch": encode(test.patch)}})
@@ -205,5 +206,37 @@ func TestPatchTargetsDecideTheRepository(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "github.com origin") {
 		t.Fatal(out.String())
+	}
+}
+
+func TestEveryWrittenFileDecidesTheRepository(t *testing.T) {
+	public := repository(t, "https://github.com/clidey/public.git")
+	enterprise := repository(t, "git@github.example.com:team/repo.git")
+	encode := func(value any) json.RawMessage {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	added := "+" + step("company/secret-action@v1.0.0")
+	patch := "*** Begin Patch\n*** Update File: " + enterprise + "\n" + added + "*** End Patch\n"
+	for name, input := range map[string]map[string]json.RawMessage{
+		// A file path does not hide a patch to another repository.
+		"file path and patch": {"file_path": encode(public), "patch": encode(patch)},
+		"nested patch":        {"changes": encode(map[string]any{"patch": patch})},
+	} {
+		dirs := workflowDirs(hookInput{Cwd: filepath.Dir(public), ToolInput: input})
+		enterpriseSeen := false
+		for _, dir := range dirs {
+			enterpriseSeen = enterpriseSeen || actionsHost(context.Background(), dir) == "github.example.com"
+		}
+		if !enterpriseSeen {
+			t.Fatalf("%s: dirs %v miss the enterprise repository", name, dirs)
+		}
+	}
+	nested := map[string]json.RawMessage{"changes": encode(map[string]any{"patch": added})}
+	if dirs := workflowDirs(hookInput{Cwd: filepath.Dir(public), ToolInput: nested}); dirs != nil {
+		t.Fatalf("a nested patch that names no file still yielded %v", dirs)
 	}
 }

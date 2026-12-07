@@ -2,9 +2,11 @@ package hook
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -63,41 +65,101 @@ func remoteHost(url string) string {
 }
 
 // workflowDirs are the directories whose repositories a tool call's workflows belong to:
-// the edited file's directory, every file a patch changes, or else the hook's cwd. A patch
-// whose targets cannot be read yields none, and the caller refuses.
+// the edited file's directory and the directory of every file each patch changes, found
+// under the same keys, at any depth, that the action references are read from. Without a
+// file path or a patch it is the hook's cwd. A patch that adds an action but names no
+// file it changes yields none, and the caller refuses.
 func workflowDirs(input hookInput) []string {
-	if path := toolInputString(input.ToolInput, "file_path"); filepath.IsAbs(path) {
-		return []string{filepath.Dir(path)}
+	var dirs []string
+	resolve := func(path string) bool {
+		if !filepath.IsAbs(path) {
+			if !filepath.IsAbs(input.Cwd) {
+				return false
+			}
+			path = filepath.Join(input.Cwd, path)
+		}
+		dirs = append(dirs, filepath.Dir(filepath.Clean(path)))
+		return true
 	}
-	patch := toolInputString(input.ToolInput, "patch")
-	if patch == "" {
-		patch = toolInputString(input.ToolInput, "input")
+	files, patches := 0, 0
+	unresolved := false
+	var visit func(key string, raw json.RawMessage)
+	visit = func(key string, raw json.RawMessage) {
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			switch key {
+			case "file_path":
+				files++
+				unresolved = unresolved || !resolve(text)
+			case "patch":
+				patches++
+				targets := patchTargets(text)
+				if len(targets) == 0 && len(ParseGitHubActionsUses(text, true)) > 0 {
+					unresolved = true
+				}
+				for _, target := range targets {
+					unresolved = unresolved || !resolve(target)
+				}
+			}
+			return
+		}
+		var list []json.RawMessage
+		if json.Unmarshal(raw, &list) == nil {
+			for _, item := range list {
+				visit(key, item)
+			}
+			return
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(raw, &object) == nil {
+			for nested, value := range object {
+				visit(strings.ToLower(nested), value)
+			}
+		}
 	}
-	if patch == "" {
+	for key, raw := range input.ToolInput {
+		visit(strings.ToLower(key), raw)
+	}
+	if unresolved {
+		return nil
+	}
+	if files == 0 && patches == 0 {
 		return []string{input.Cwd}
 	}
-	var dirs []string
+	return dirs
+}
+
+// patchTargets are the files a patch writes, in the apply_patch format and in unified
+// diffs, with git's quoting and a/ b/ prefixes removed.
+func patchTargets(patch string) []string {
+	var targets []string
 	for _, line := range strings.Split(patch, "\n") {
-		line = strings.TrimSpace(line)
+		line = strings.TrimRight(line, "\r")
 		var target string
-		for _, prefix := range []string{"*** Update File: ", "*** Add File: ", "*** Move to: ", "+++ b/", "+++ "} {
+		unified := false
+		for _, prefix := range []string{"*** Update File: ", "*** Add File: ", "*** Move to: ", "+++ "} {
 			if rest, found := strings.CutPrefix(line, prefix); found {
-				target = strings.TrimSpace(rest)
+				target, unified = strings.TrimSpace(rest), prefix == "+++ "
 				break
 			}
 		}
-		if target == "" || target == "/dev/null" {
+		if target == "" {
 			continue
 		}
-		if !filepath.IsAbs(target) {
-			if !filepath.IsAbs(input.Cwd) {
-				return nil
-			}
-			target = filepath.Join(input.Cwd, target)
+		if unquoted, err := strconv.Unquote(target); err == nil && strings.HasPrefix(target, "\"") {
+			target = unquoted
 		}
-		dirs = append(dirs, filepath.Dir(target))
+		if unified {
+			// A timestamp may follow the name after a tab.
+			target, _, _ = strings.Cut(target, "\t")
+			if target == "/dev/null" {
+				continue
+			}
+			target = strings.TrimPrefix(target, "b/")
+		}
+		targets = append(targets, target)
 	}
-	return dirs
+	return targets
 }
 
 // existingActions are the action references already in the file a tool call writes or
