@@ -427,7 +427,12 @@ environment assignments, ranges, local paths, unsupported options, wrappers such
 as `sudo` or `xargs`, or shell syntax the hook does not follow (subshells,
 loops, comments), or runs in a directory it cannot determine, the hook denies it
 before package lookups and says what to run instead. It also denies scripts
-piped into a shell (`curl ... | sh`). It never checks a partial package list and
+piped into a shell (`curl ... | sh`), commands whose program or `sh -c`/`eval`
+code is computed, and writes into places that run later (`.git`, `bin` and hooks
+directories, shell profiles) or of a file the same command then runs. Text that
+mentions an install is treated as data only for an allowlist of plain read and
+git forms; any other program, option, environment prefix or redirect makes the
+hook refuse a command that mentions an install anywhere. It never checks a partial package list and
 treats that as complete. Only the version options shown above (`--version`, or
 `-v` for Ruby tools), Maven's `dependency:get -Dartifact=group:artifact:version`
 form, pip's `--target`, `--user` and `--upgrade`, and the lockfile-install

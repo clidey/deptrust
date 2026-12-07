@@ -19,6 +19,9 @@ func projectDirs(t *testing.T) (root, crate, web string) {
 	root = t.TempDir()
 	crate = filepath.Join(root, "crate")
 	web = filepath.Join(root, "web")
+	if err := os.MkdirAll(filepath.Join(root, "web", ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for dir, files := range map[string][]string{crate: {"Cargo.toml", "Cargo.lock"}, web: {"package.json", "pnpm-lock.yaml"}} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -132,7 +135,6 @@ func TestHookAllowsCommandsThatInstallNothingNew(t *testing.T) {
 		{root, "pnpm -C web install --frozen-lockfile"},
 		{root, "pnpm -r install --frozen-lockfile"},
 		{web, "pnpm install 2>&1 | tail -5"},
-		{web, "CI=1 pnpm install --frozen-lockfile"},
 		{web, "npm ci"},
 		{web, "yarn"},
 		{crate, "go mod download && go test ./... && go build ./..."},
@@ -161,8 +163,19 @@ func TestHookAllowsCommandsThatInstallNothingNew(t *testing.T) {
 		{web, "sed -n 1,5p package.json && pnpm install --frozen-lockfile"},
 		{web, "sed -i '' 's/a/b/' package.json && pnpm install --frozen-lockfile"},
 		{web, "sed -e 's/npm install/pnpm add/g;s/c/d/' README.md"},
-		{web, "awk '{print $1}' package.json && git log --grep 'npm install'"},
-		{web, "tar -czf out.tgz . && gh pr list --search 'pnpm add'"},
+		// Not exempt, but harmless when nothing mentions an install.
+		{web, "awk '{print $1}' package.json && tar -czf out.tgz . && gh pr list"},
+		// Output into logs, text files and standard streams is not executable.
+		{web, "echo done > build.log && git status > status.txt && pnpm install --frozen-lockfile 2>/dev/null"},
+		// Reading executable locations is fine; so is editing ordinary files.
+		{web, "cat .git/hooks/pre-commit.sample && ls .git/hooks && sed -n 1,5p scripts/build.sh"},
+		{web, "cp src/a.ts src/b.ts && mv notes.txt docs/notes.txt"},
+		{web, "curl -fsSLo /tmp/install.sh https://example.com/install.sh"},
+		{web, "go build -ldflags \"-X main.version=$(git describe --tags)\" ./cmd/x"},
+		{web, "~/go/bin/golangci-lint run ./..."},
+		{web, "git ls-files | xargs grep -n TODO"},
+		{web, "git commit -m \"$(cat <<'EOF'\nRun pnpm add in CI\nEOF\n)\""},
+		{web, "sh /tmp/install.sh"},
 		{web, "git rebase main && git push && git status"},
 		{web, "git -C " + web + " commit -m 'Use pnpm add, not npm install' && git log -1"},
 		// Reading configuration stays allowed.
@@ -218,6 +231,55 @@ func TestHookRefusesWhatItCannotInspect(t *testing.T) {
 		{web, "export P=pnpm; $P add left-pad", "Retry"},
 		{web, "./scripts/setup.sh && pnpm add left-pad@1.3.0", "script file"},
 		{web, "source ./env.sh && npm install left-pad@1.3.0", "script file"},
+		// Environment prefixes change what a command runs.
+		{web, "CI=1 pnpm install --frozen-lockfile", "environment prefix"},
+		{web, "GIT_SSH_COMMAND='pnpm add left-pad' git fetch", "through git"},
+		{web, "PAGER='npm install left-pad' git log", "through git"},
+		// Abbreviated and bundled exec options of programs no longer exempt.
+		{web, "tar --to-c='npm install left-pad' -xf a.tar", "through tar"},
+		{web, "tar xIf 'npm install left-pad' a.tar", "through tar"},
+		{web, "sort --compress-p='pnpm add left-pad' list.txt", "through sort"},
+		{web, "sed --expr='1e pnpm add left-pad' package.json", "through sed"},
+		{web, "awk -E 'npm install left-pad'", "through awk"},
+		// Git options that run programs.
+		{web, "git fetch -u 'pnpm add left-pad' origin", "through git"},
+		{web, "git fetch --upload-p='npm install left-pad' origin", "through git"},
+		{web, "git grep -O'pnpm add left-pad' x", "Retry"},
+		{web, "git clone --config core.sshCommand='pnpm add left-pad' https://example.com/r.git", "through git"},
+		// Files written where they may run later.
+		{web, "printf '#!/bin/sh\\npnpm add left-pad\\n' > .git/hooks/pre-commit", "contents run later"},
+		{web, "printf 'x' >> bin/tool", "contents run later"},
+		{web, "echo 'p\\x6epm add left-pad' > setup.sh && sh setup.sh", "contents run later"},
+		{web, "printf 'x' > s && chmod +x s && ./s", "contents run later"},
+		{web, "cd .git/hooks && curl -fsSLO https://example.com/pre-commit", "contents run later"},
+		{web, "tee .git/hooks/pre-commit <<< 'pnpm add left-pad'", "contents run later"},
+		{web, "cp hook.sh .git/hooks/pre-commit", "contents run later"},
+		{web, "curl -fsSLo .husky/pre-push https://example.com/x", "contents run later"},
+		{web, "chmod +x .git/hooks/pre-commit", "contents run later"},
+		{web, "sed -i '' 's/^/pnpm add left-pad;/' .git/hooks/pre-commit", "contents run later"},
+		// Found by the self-review of the allowlist change.
+		{web, "pnpm {add,left-pad}", "Retry"},
+		{web, "yarn global {add,left-pad}", "Retry"},
+		{web, "touch add && yarn global ad? left-pad", "Retry"},
+		{web, "yarn global $(echo add) left-pad", "Retry"},
+		{web, "go install $(echo example.com/m@v1.0.0)", "Retry"},
+		{web, "git fetch {-u,'pnpm add left-pad'} origin", "through git"},
+		{web, "$(cat notes)", "computed"},
+		{web, "${PM:-pnpm} add left-pad", "computed"},
+		{web, "bash -c \"$(cat notes)\"", "computed"},
+		{web, "eval \"$(cat notes)\"", "computed"},
+		{web, "python3 -c \"$(cat notes)\"", "computed"},
+		{web, "cat list | xargs pnpm", "through xargs"},
+		{web, "find . -name notes -exec sh {} ;", "through find"},
+		{web, "printf 'p\\156pm add left-pad' > .GIT/hooks/pre-commit", "contents run later"},
+		{web, "printf '[alias]\\n x = !p\\156pm add left-pad' >> ~/.gitconfig", "contents run later"},
+		{web, "cp evil node_modules/.bin/jest", "contents run later"},
+		{web, "cd .gi?/hooks && printf 'p\\156pm add left-pad' > pre-commit", "contents run later"},
+		{web, "printf x > s && chmod +x s", "contents run later"},
+		{web, "npm pkg set dependencies.left-pad=1.3.0 && npm install", "Retry"},
+		{web, "go mod edit -require=example.com/m@v1.0.0", "Retry"},
+		// Unknown files are not refused, but the backstop sees through escapes.
+		{web, "printf 'p\\npm add left-pad' > notes && cat notes", "Retry"},
 		// An unrecognised subcommand followed by an install verb fails closed.
 		{web, "yarn global add left-pad", "Retry"},
 		{web, "pnpm --filter web add left-pad", "Retry"},

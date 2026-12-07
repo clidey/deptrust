@@ -18,6 +18,11 @@ type shellWord struct {
 	quoted    bool // some part was quoted
 	tilde     bool // starts with an unquoted ~
 	procSubst bool // contains <(...) or >(...)
+	// dynamic: an expansion other than a leading ~ (variable, substitution,
+	// glob, brace, escape); subst: a command or process substitution, whose
+	// output the hook cannot know.
+	dynamic bool
+	subst   bool
 }
 
 type shellCommand struct {
@@ -25,6 +30,7 @@ type shellCommand struct {
 	nested    []*shellScript // command and process substitutions; they run too
 	op        string         // operator after this command: && || ; | |& & or ""
 	stdinText *string        // heredoc or here-string fed to stdin
+	outputs   []shellWord    // targets of output redirections (>, >>, &>, <>)
 }
 
 type shellScript struct {
@@ -160,7 +166,7 @@ func (l *shellLexer) script(end byte) *shellScript {
 			if l.i < len(l.s) && l.s[l.i] == '>' {
 				l.i++
 			}
-			l.redirectTarget(&cur)
+			cur.outputs = append(cur.outputs, l.redirectTarget(&cur))
 		case c == '&':
 			l.i++
 			flush("&")
@@ -239,7 +245,7 @@ func (l *shellLexer) word(cur *shellCommand) shellWord {
 		case (c == '<' || c == '>') && next == '(':
 			l.i += 2
 			cur.nested = append(cur.nested, l.script(')'))
-			w.literal = false
+			w.literal, w.dynamic, w.subst = false, true, true
 			w.procSubst = true
 		case c == '<' || c == '>':
 			return w
@@ -262,7 +268,7 @@ func (l *shellLexer) word(cur *shellCommand) shellWord {
 				l.i += 2
 				continue
 			}
-			w.literal = false
+			w.literal, w.dynamic = false, true
 			if l.i+1 < len(l.s) {
 				b.WriteByte(next)
 			}
@@ -270,31 +276,31 @@ func (l *shellLexer) word(cur *shellCommand) shellWord {
 		case c == '$' && next == '(':
 			l.i += 2
 			cur.nested = append(cur.nested, l.script(')'))
-			w.literal = false
+			w.literal, w.dynamic, w.subst = false, true, true
 		case c == '$' && next == '\'':
 			// ANSI-C quoting interprets escapes; treat like a variable.
-			w.literal = false
+			w.literal, w.dynamic = false, true
 			l.i++
 		case c == '$':
-			w.literal = false
+			w.literal, w.dynamic = false, true
 			b.WriteByte(c)
 			l.i++
 		case c == '`':
 			l.i++
 			cur.nested = append(cur.nested, l.script('`'))
-			w.literal = false
+			w.literal, w.dynamic, w.subst = false, true, true
 		case c == '*' || c == '?' || c == '[' || c == '{' || c == '}':
-			w.literal = false
+			w.literal, w.dynamic = false, true
 			b.WriteByte(c)
 			l.i++
 		case c == '~' && l.i == start:
 			w.tilde = true
-			w.literal = false
+			w.literal = false // a leading ~ expands predictably, so not dynamic
 			b.WriteByte(c)
 			l.i++
 		default:
 			if c < 0x20 || c == 0x7f {
-				w.literal = false
+				w.literal, w.dynamic = false, true
 			}
 			b.WriteByte(c)
 			l.i++
@@ -322,7 +328,7 @@ func (l *shellLexer) doubleQuote(cur *shellCommand, w *shellWord, b *strings.Bui
 			l.complex = true // quoting inside backquotes is not modeled
 			return
 		case c == '\\':
-			w.literal = false
+			w.literal, w.dynamic = false, true
 			if l.i+1 < len(l.s) {
 				b.WriteByte(next)
 			}
@@ -330,18 +336,18 @@ func (l *shellLexer) doubleQuote(cur *shellCommand, w *shellWord, b *strings.Bui
 		case c == '$' && next == '(':
 			l.i += 2
 			cur.nested = append(cur.nested, l.script(')'))
-			w.literal = false
+			w.literal, w.dynamic, w.subst = false, true, true
 		case c == '$':
-			w.literal = false
+			w.literal, w.dynamic = false, true
 			b.WriteByte(c)
 			l.i++
 		case c == '`':
 			l.i++
 			cur.nested = append(cur.nested, l.script('`'))
-			w.literal = false
+			w.literal, w.dynamic, w.subst = false, true, true
 		default:
 			if c < 0x20 && c != '\n' && c != '\t' || c == 0x7f {
-				w.literal = false
+				w.literal, w.dynamic = false, true
 			}
 			b.WriteByte(c)
 			l.i++
@@ -378,11 +384,19 @@ func (l *shellLexer) redirect(cur *shellCommand) {
 		l.pending = append(l.pending, heredoc{delim: target.text, stripTabs: strip, quoted: target.quoted || !target.literal, body: body})
 	default:
 		// < > >> >| <> <& >&
+		output := l.s[l.i] == '>'
 		l.i++
 		if l.i < len(l.s) && strings.IndexByte("<>|&", l.s[l.i]) >= 0 {
+			output = output || l.s[l.i] == '>' // <>
+			if l.s[l.i] == '&' && l.s[l.i-1] == '<' {
+				output = false // <& duplicates an input
+			}
 			l.i++
 		}
-		l.redirectTarget(cur)
+		target := l.redirectTarget(cur)
+		if output {
+			cur.outputs = append(cur.outputs, target)
+		}
 	}
 }
 

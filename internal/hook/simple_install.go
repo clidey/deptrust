@@ -199,8 +199,16 @@ func parseShellCommand(command, cwd string) ([]hookRequest, error) {
 	// runs a script file, the lexer cannot see everything that executes. Keep
 	// the pre-lexer rule for those: refuse if the whole text, with recorded
 	// variable values substituted, mentions a manager and an install verb.
-	if e.err == nil && e.indirect && (legacyInstallMention(command) || legacyInstallMention(e.expand(command))) {
-		e.fail(indirectReason)
+	if e.err == nil && e.indirect {
+		for _, text := range []string{command, e.expand(command)} {
+			// Also with escapes such as \n or %s turned into spaces, so
+			// printf 'x\npnpm add y' still shows pnpm as a word.
+			plain := escapeRE.ReplaceAllString(text, " ")
+			if legacyInstallMention(text) || legacyInstallMention(plain) || mentionsInstallText(plain) {
+				e.fail(indirectReason)
+				break
+			}
+		}
 	}
 	if e.err != nil {
 		return nil, e.err
@@ -208,7 +216,9 @@ func parseShellCommand(command, cwd string) ([]hookRequest, error) {
 	return e.requests, nil
 }
 
-const indirectReason = "deptrust could not fully inspect this install command: it computes the command it runs (a variable, eval or sh -c of a variable) or runs a script file, and also mentions an install. " + retryAdvice
+const computedReason = "deptrust cannot inspect a command whose program, or whose code for sh -c, eval or an interpreter, is computed by a variable, substitution, glob or brace expansion: it may run an install. Write the program and its arguments out literally. " + retryAdvice
+
+const indirectReason = "deptrust could not fully inspect this install command: it mentions an install and also runs or writes something the hook cannot follow (a variable or eval as the command, a script file, an environment prefix, a file written where it may run later, or a program not known to treat its arguments as data). Run the install as its own command. " + retryAdvice
 
 // The detection the hook used before it lexed commands: a manager name and an
 // install verb anywhere in the text.
@@ -218,6 +228,8 @@ var legacyInstallVerbRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:install|i|a
 func legacyInstallMention(text string) bool {
 	return legacyInstallManagerRE.MatchString(text) && legacyInstallVerbRE.MatchString(text)
 }
+
+var escapeRE = regexp.MustCompile(`\\(?:x[0-9A-Fa-f]{1,2}|[0-7]{1,3}|.)|%[-0-9.]*[a-zA-Z]`)
 
 var variableRefRE = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
 
@@ -258,6 +270,57 @@ type evaluator struct {
 	depth    int
 	vars     map[string]string
 	indirect bool
+	written  map[string]bool // files this command writes, to refuse running them
+}
+
+func absPath(p string, dir dirState) string {
+	if !filepath.IsAbs(p) && dir.path != "" {
+		p = filepath.Join(dir.path, p)
+	}
+	return filepath.Clean(p)
+}
+
+// noteWrite records a file the command writes, refusing executable locations
+// and any write made from inside .git or a hooks directory.
+func (e *evaluator) noteWrite(p string, dir dirState) bool {
+	full := absPath(p, dir)
+	if executableLocation(p) {
+		e.fail(plantReason)
+		return false
+	}
+	if dir.known && dir.path != "" {
+		inside := "/" + strings.ToLower(filepath.ToSlash(dir.path)) + "/"
+		for _, d := range []string{"/.git/", "/hooks/", "/.husky/", "/.githooks/"} {
+			if strings.Contains(inside, d) {
+				e.fail(plantReason) // cd .git/hooks && curl -O ...
+				return false
+			}
+		}
+	}
+	relative := p == "" || !filepath.IsAbs(p) && !strings.HasPrefix(p, "~")
+	if !dir.known && relative && !safeOutput(shellWord{text: p, literal: true}) {
+		// After cd $X or cd .gi?/hooks the target could be anywhere.
+		e.fail(plantReason)
+		return false
+	}
+	if p == "" {
+		return true // only the directory was checked
+	}
+	if e.written == nil {
+		e.written = map[string]bool{}
+	}
+	e.written[full] = true
+	return true
+}
+
+// runsWritten refuses running a file this command wrote (echo ... > s.sh &&
+// sh s.sh), whose contents the hook cannot read.
+func (e *evaluator) runsWritten(p string, dir dirState) bool {
+	if e.written[absPath(p, dir)] {
+		e.fail(plantReason)
+		return true
+	}
+	return false
 }
 
 func (e *evaluator) fail(reason string) {
@@ -324,35 +387,59 @@ func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool, input s
 	for len(words) > 0 && assignmentRE.MatchString(words[0].text) {
 		assigned = true
 		e.record(words[0].text)
+		// The value (GIT_SSH_COMMAND='pnpm add x') is checked with the command.
+		input += " " + words[0].text
 		words = words[1:]
 	}
-	if len(words) == 0 && assigned {
-		e.indirect = true // P=pnpm; the value may be run later
-		return dir, false
+	if assigned {
+		// P=pnpm may be run later; GIT_SSH_COMMAND=..., PAGER=... or
+		// npm_config_*=... change what the command itself runs.
+		e.indirect = true
+		if len(words) == 0 {
+			return dir, false
+		}
+	}
+	for _, target := range c.outputs {
+		if fileOutput(target) && !e.noteWrite(target.text, dir) {
+			return dir, false
+		}
+		if !safeOutput(target) {
+			// The file may be run later: .git/hooks, a bin directory, a script.
+			e.indirect = true
+		}
 	}
 	for len(words) > 0 {
 		exe := words[0]
-		if !exe.literal {
-			// A computed program name: refuse if it may be a manager asked to
-			// install ($PM install x), whatever its value.
-			e.indirect = true
-			if e.mentions(words, input) {
-				e.fail(simpleInstallReason)
-				return dir, false
-			}
-			for _, w := range words[1:] {
-				for _, verbs := range installVerbs {
-					if verbs[w.text] {
-						e.fail(simpleInstallReason)
-						return dir, false
-					}
-				}
-			}
+		if exe.dynamic {
+			// A computed program name ($PM, $(cat notes), {pnpm,add,x}) may
+			// be anything, including an install the hook cannot see.
+			e.fail(computedReason)
 			return dir, false
+		}
+		if exe.tilde {
+			e.indirect = true // ~/go/bin/tool runs a file the hook does not read
 		}
 		name := commandName(exe.text)
 		if strings.ContainsAny(exe.text, `/\`) && installVerbs[name] == nil {
 			e.indirect = true // ./scripts/setup.sh runs a file the hook does not read
+			if e.runsWritten(exe.text, dir) {
+				return dir, false
+			}
+		}
+		if writes(name, words[1:]) && !e.noteWrite("", dir) { // curl -O from inside .git/hooks
+			return dir, false
+		}
+		if name == "chmod" {
+			for _, w := range words[1:] {
+				if e.runsWritten(w.text, dir) { // printf ... > s && chmod +x s
+					return dir, false
+				}
+			}
+		}
+		for _, p := range writtenPaths(name, words[1:]) {
+			if !e.noteWrite(p, dir) { // cp x .git/hooks/pre-commit, curl -o bin/tool
+				return dir, false
+			}
 		}
 		switch {
 		case oneOf(name, "command", "builtin", "exec", "nohup", "time", "!", "noglob", "nocorrect"):
@@ -392,9 +479,20 @@ func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool, input s
 					e.fail(pipedShellReason(name))
 				}
 			}
+			if len(words) > 1 && e.runsWritten(words[1].text, dir) {
+				return dir, false
+			}
 		case pythonRE.MatchString(name) && len(words) > 2 && words[1].text == "-m" && oneOf(words[2].text, "pip", "pip3"):
 			e.manager("pip", words[3:], dir, assigned)
 		case pythonRE.MatchString(name) || interpreters[name]:
+			e.indirect = true // runs code the hook does not read
+			for i, w := range words[1:] {
+				// python3 -c "$(cat notes)", node -e "$CODE"
+				if w.subst || w.dynamic && i > 0 && oneOf(words[i].text, "-c", "-e", "--eval", "-p", "--print", "-E") {
+					e.fail(computedReason)
+					return dir, false
+				}
+			}
 			if fromPipe && (len(words) == 1 || words[1].text == "-") {
 				e.fail(pipedShellReason(name))
 			} else if e.mentions(words[1:], input) {
@@ -408,21 +506,28 @@ func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool, input s
 					e.fail(pipedShellReason(name + " " + w.text)) // curl ... | sudo bash
 					return dir, false
 				}
+				if w.subst {
+					e.fail(computedReason) // sudo $(cat notes)
+					return dir, false
+				}
+				// xargs, parallel and find add words the hook cannot see (cat
+				// list | xargs pnpm), so naming a manager, shell or
+				// interpreter at all is refused.
+				target := commandName(w.text)
+				if oneOf(name, "xargs", "parallel", "find") && (installVerbs[target] != nil || shells[target] || interpreters[target] || pythonRE.MatchString(target)) {
+					e.fail(runnerReason(name))
+					return dir, false
+				}
 			}
 			if e.mentions(words[1:], input) {
 				e.fail(runnerReason(name))
 			}
-		case dataPrograms[name]:
-			// Its arguments and input are data (a grep pattern, a commit
-			// message) unless it is used in a form that runs commands.
-			if name == "gh" && ghExtensionInstall(words[1:]) {
-				e.fail(ghExtensionReason)
-			} else if dataProgramExecutes(name, words[1:]) {
-				e.indirect = true
-				if e.mentions(words[1:], input) {
-					e.fail(runnerReason(name))
-				}
-			}
+		case name == "gh" && ghExtensionInstall(words[1:]):
+			e.fail(ghExtensionReason)
+		case !assigned && isDataUse(name, words[1:]):
+			// An allowlisted form: its arguments and input are data (a grep
+			// pattern, a commit message). Everything else falls through to the
+			// checks for unknown programs.
 		default:
 			if base, suffixed := windowsSuffixed(name); suffixed {
 				if _, ok := installVerbs[base]; ok && e.mentions(words, input) {
@@ -434,8 +539,10 @@ func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool, input s
 				e.manager(name, words[1:], dir, assigned)
 				return dir, false
 			}
-			// An unrecognised program may run its arguments or input as a
-			// command (make, just, task, run0, a wrapper this list lacks).
+			// Any other program, or a data program in a form not allowlisted,
+			// may run its arguments or input as a command (make, just, run0,
+			// tar --to-command, git -c, tee .git/hooks/x), so it fails closed.
+			e.indirect = true
 			if e.mentions(words[1:], input) {
 				e.fail(runnerReason(name))
 			}
@@ -498,11 +605,8 @@ func resolveDir(w shellWord, dir dirState) dirState {
 func (e *evaluator) evalWords(args []shellWord, dir dirState) {
 	parts := make([]string, len(args))
 	for i, w := range args {
-		if !w.literal {
-			e.indirect = true
-			if e.mentions(args) {
-				e.fail(simpleInstallReason)
-			}
+		if w.dynamic {
+			e.fail(computedReason) // eval "$(curl ...)", eval $X
 			return
 		}
 		parts[i] = w.text
@@ -544,11 +648,8 @@ func (e *evaluator) shell(name string, words []shellWord, c shellCommand, dir di
 			return
 		}
 		script := words[positional]
-		if !script.literal {
-			e.indirect = true
-			if mentionsInstallText(e.expand(script.text)) {
-				e.fail(simpleInstallReason)
-			}
+		if script.dynamic {
+			e.fail(computedReason) // bash -c "$(cat notes)"
 			return
 		}
 		e.run(script.text, dir)
@@ -559,6 +660,7 @@ func (e *evaluator) shell(name string, words []shellWord, c shellCommand, dir di
 			e.fail(pipedShellReason(name))
 		}
 		e.indirect = true
+		e.runsWritten(words[positional].text, dir)
 		return // runs a script file
 	}
 	if c.stdinText != nil {
@@ -669,8 +771,36 @@ func parseManager(name string, args []shellWord) (managerCall, error) {
 		// Bare yarn installs from the lockfile; other forms print help.
 		return call, nil
 	}
+	for _, w := range rest[:verbAt+1] {
+		if w.dynamic {
+			return retry() // pnpm {add,x}, pnpm $VERB x: the subcommand is computed
+		}
+	}
 	verb := rest[verbAt].text
 	lead, after := rest[:verbAt], rest[verbAt+1:]
+	// Builds and tests read their flags themselves (go build -ldflags
+	// "-X v=$(git describe)"); they have no nested subcommand to produce.
+	buildOnly := oneOf(name, "go", "cargo") && oneOf(verb, "build", "test", "vet", "run", "check", "clippy", "fmt", "doc", "bench")
+	for _, w := range rest[verbAt+1:] {
+		// A glob or brace can produce an install verb (yarn global {add,x},
+		// or ad? matching a file named add), and a substitution can produce
+		// anything.
+		if !buildOnly && (w.subst || w.dynamic && strings.ContainsAny(w.text, "*?[{")) {
+			return retry()
+		}
+	}
+	// Commands that write a dependency into the manifest for a later
+	// install: go mod edit -require, npm pkg set dependencies.x=1.
+	if oneOf(name, "npm", "pnpm", "yarn", "bun") && verb == "pkg" && len(after) > 0 && oneOf(after[0].text, "set", "fix") {
+		return retry()
+	}
+	if name == "go" && verb == "mod" {
+		for _, w := range after {
+			if t := strings.TrimLeft(w.text, "-"); strings.HasPrefix(t, "require") || strings.HasPrefix(t, "replace") {
+				return retry()
+			}
+		}
+	}
 	if !installVerbs[name][verb] {
 		switch {
 		case name == "uv" && verb == "tool" && len(after) > 0 && oneOf(after[0].text, "install", "upgrade"):
@@ -725,6 +855,9 @@ func parseManager(name string, args []shellWord) (managerCall, error) {
 		// Without @version, go install builds packages at the versions go.mod
 		// already requires; with one it fetches that module version.
 		for _, w := range after {
+			if w.dynamic {
+				return retry() // go install $(echo x@v1): the version is computed
+			}
 			if strings.Contains(w.text, "@") {
 				fields, ok := plainWords(after)
 				if !ok {

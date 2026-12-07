@@ -1,155 +1,162 @@
 package hook
 
-import "strings"
+import (
+	"path/filepath"
+	"strings"
+)
 
-// Programs whose arguments and stdin are data (a grep pattern, a commit
-// message), so text that mentions an install is not one. Several can also run
-// commands; dataProgramExecutes recognises those forms, and then the words are
-// checked like any other program's and the whole-command backstop applies.
-var dataPrograms = set("git", "grep", "egrep", "fgrep", "rg", "ag", "ack", "echo", "printf", "cat", "bat", "less", "more",
-	"head", "tail", "sed", "gsed", "awk", "gawk", "nawk", "mawk", "cut", "tr", "sort", "uniq", "wc", "tee", "diff", "cmp",
-	"comm", "column", "jq", "yq", "ls", "tree", "fd", "stat", "file", "du", "df", "touch", "mkdir", "rmdir", "rm", "cp",
-	"mv", "ln", "chmod", "chown", "test", "[", "true", "false", "printenv", "which", "type", "whereis", "basename",
-	"dirname", "realpath", "readlink", "date", "sleep", "base64", "shasum", "sha256sum", "md5", "md5sum", "xxd", "od",
-	"nl", "fold", "fmt", "tar", "bsdtar", "gtar", "zip", "unzip", "gzip", "gunzip", "ps", "kill", "pbcopy", "pbpaste",
-	"open", "code", "vi", "vim", "nvim", "view", "nano", "gh", "curl", "wget", "deptrust", "codegraph", "exit", "return",
-	"set", "unset", "shift", "wait", "read", "mktemp")
+// Treating a program's arguments as data (a grep pattern, a commit message)
+// is an exemption from the install-mention check, so it is granted only to an
+// allowlist of known-safe forms. Anything else, including every option or
+// subcommand not listed here, is checked like an unknown program and marks
+// the command indirect, so the whole-command backstop applies. New forms must
+// be added deliberately; nothing is exempt by default.
 
-// Git subcommands that do not run commands given on the command line. An
-// alias or external git-<name> may run anything, so other names execute.
-var gitDataCommands = set("add", "stage", "am", "apply", "archive", "blame", "branch", "checkout", "cherry-pick",
-	"cherry", "clean", "clone", "commit", "config", "describe", "diff", "fetch", "format-patch", "grep", "init", "log",
-	"ls-files", "ls-remote", "ls-tree", "merge", "merge-base", "mv", "notes", "pull", "push", "range-diff", "rebase",
-	"reflog", "remote", "reset", "restore", "revert", "rev-list", "rev-parse", "rm", "shortlog", "show", "show-ref",
-	"stash", "status", "switch", "tag", "worktree", "cat-file", "check-ignore", "hash-object", "sparse-checkout",
-	"gc", "fsck", "count-objects", "var", "version", "help", "whatchanged", "for-each-ref", "symbolic-ref", "update-ref",
-	"update-index", "write-tree", "read-tree", "diff-tree", "diff-files", "diff-index", "name-rev", "blame", "annotate")
+// Programs that read or print and cannot run a command in any form.
+var readOnlyPrograms = set("cat", "head", "tail", "wc", "ls", "printf", "echo", "cut", "tr", "uniq", "cmp", "comm",
+	"column", "jq", "stat", "file", "du", "df", "which", "type", "whereis", "basename", "dirname", "realpath",
+	"readlink", "date", "sleep", "true", "false", "test", "[", "printenv", "pwd", "shasum", "sha256sum", "md5",
+	"md5sum", "xxd", "od", "nl", "fold", "ps", "kill", "diff", "deptrust", "codegraph", "exit", "return", "set",
+	"unset", "shift", "wait", "read", "mktemp", "rm", "rmdir", "mkdir", "touch", "pbcopy", "pbpaste")
 
-var ghDataCommands = set("pr", "issue", "repo", "release", "run", "workflow", "api", "auth", "browse", "gist", "search",
-	"status", "label", "cache", "variable", "secret", "ruleset", "project", "attestation", "org", "help", "version",
-	"completion")
+// Git subcommands exempt in their plain forms.
+var gitSafeCommands = set("status", "log", "diff", "show", "add", "stage", "commit", "rm", "mv", "restore", "switch",
+	"branch", "tag", "push", "pull", "fetch", "stash", "rev-parse", "ls-files", "blame", "config")
 
-func positionals(args []shellWord) []string {
-	var out []string
-	for _, w := range args {
-		if !strings.HasPrefix(w.text, "-") {
-			out = append(out, w.text)
-		}
-	}
-	return out
-}
+// Git long options that run a program or load configuration. Git accepts any
+// unambiguous prefix of a long option, so prefixes of these count too.
+var gitExecOptions = []string{"--config", "--config-env", "--upload-pack", "--receive-pack", "--open-files-in-pager",
+	"--ext-diff", "--exec", "--exec-path", "--template", "--textconv"}
 
-// ghExtensionInstall reports `gh extension install|upgrade`, which installs
-// code from a repository deptrust cannot vet.
-func ghExtensionInstall(args []shellWord) bool {
-	sub := positionals(args)
-	return len(sub) >= 2 && oneOf(sub[0], "extension", "ext", "extensions") && oneOf(sub[1], "install", "upgrade")
-}
-
-const ghExtensionReason = "deptrust cannot vet GitHub CLI extensions: gh extension install and upgrade run code from that repository. Ask the user to install it themselves"
-
-// dataProgramExecutes reports whether a data program is used in a form that
-// can run a command.
-func dataProgramExecutes(name string, args []shellWord) bool {
-	hasPrefix := func(prefixes ...string) bool {
-		for _, w := range args {
-			for _, p := range prefixes {
-				if strings.HasPrefix(w.text, p) {
-					return true
-				}
-			}
-		}
+// isDataUse reports whether a program is used in an allowlisted form whose
+// arguments and input are data.
+func isDataUse(name string, args []shellWord) bool {
+	switch {
+	case readOnlyPrograms[name]:
+		return true // whatever its arguments expand to, it cannot run them
+	case name != "git" && anyDynamic(args):
+		// An expanded option ({-u,x}, $OPT) could be any option, so only
+		// plain words are matched against the allowlist.
 		return false
+	case name == "git":
+		return gitIsData(args)
+	case oneOf(name, "grep", "egrep", "fgrep"):
+		return !longOptionPrefixOf(args, "--open-files-in-pager") && !shortOptionHas(args, 'O')
+	case name == "rg":
+		return !longOptionPrefixOf(args, "--pre", "--pre-glob")
+	case name == "sed":
+		return sedIsData(args)
 	}
-	switch name {
-	case "git":
-		return gitExecutes(args)
-	case "gh":
-		sub := positionals(args)
-		if len(sub) == 0 {
+	return false
+}
+
+// longOptionPrefixOf reports an argument that is one of the long options or
+// an abbreviation of one (getopt_long and git accept unique prefixes).
+func longOptionPrefixOf(args []shellWord, options ...string) bool {
+	for _, w := range args {
+		if w.text == "--" {
 			return false
 		}
-		switch sub[0] {
-		case "alias", "config":
-			// alias set and config set (pager, editor, browser) plant a
-			// command that runs later; list and get only read.
-			return len(sub) < 2 || !oneOf(sub[1], "list", "ls", "get")
-		case "extension", "ext", "extensions":
-			return len(sub) < 2 || !oneOf(sub[1], "list", "ls", "browse", "search")
+		if !strings.HasPrefix(w.text, "--") || len(w.text) < 3 {
+			continue
 		}
-		return !ghDataCommands[sub[0]] // an alias or extension
-	case "sed", "gsed":
-		return !sedIsData(args)
-	case "awk", "gawk", "nawk", "mawk":
-		// system(), pipes to or from a command, and program files.
-		for _, w := range args {
-			if strings.Contains(w.text, "system") || strings.Contains(w.text, "|") || oneOf(w.text, "-f", "--file") || strings.HasPrefix(w.text, "-f") {
+		name, _, _ := strings.Cut(w.text, "=")
+		for _, option := range options {
+			if strings.HasPrefix(option, name) {
 				return true
 			}
 		}
-		return false
-	case "tar", "bsdtar", "gtar":
-		return hasPrefix("--checkpoint-action", "--to-command", "--use-compress-program", "-I", "--info-script",
-			"--new-volume-script", "-F", "--rsh-command", "--rmt-command")
-	case "vi", "vim", "nvim", "view":
-		return hasPrefix("-c", "+", "--cmd", "-S", "-s")
-	case "less", "more":
-		return hasPrefix("+")
-	case "sort":
-		return hasPrefix("--compress-program")
-	case "rg":
-		return hasPrefix("--pre")
-	case "fd":
-		return hasPrefix("-x", "-X", "--exec")
-	case "bat":
-		return hasPrefix("--pager")
-	case "zip":
-		return hasPrefix("-TT", "--unzip-command")
-	case "open", "code":
-		return true // opens files with whatever handles them, including scripts
 	}
 	return false
 }
 
-func gitExecutes(args []shellWord) bool {
-	i := 0
-	for i < len(args) {
-		t := args[i].text
-		switch {
-		case t == "-c" || strings.HasPrefix(t, "--config-env") || strings.HasPrefix(t, "--exec-path"):
-			return true // configuration such as core.pager, alias.x='!cmd'
-		case strings.HasPrefix(t, "-c") && !strings.HasPrefix(t, "--"):
-			return true
-		case oneOf(t, "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"):
-			i += 2
-			continue
-		case strings.HasPrefix(t, "-"):
-			i++
+// shortOptionHas reports a short-option cluster (-xOf) containing letter.
+func shortOptionHas(args []shellWord, letters ...byte) bool {
+	for _, w := range args {
+		t := w.text
+		if t == "--" {
+			return false
+		}
+		if len(t) < 2 || t[0] != '-' || t[1] == '-' {
 			continue
 		}
-		break
+		for _, letter := range letters {
+			if strings.IndexByte(t[1:], letter) >= 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func anyDynamic(args []shellWord) bool {
+	for _, w := range args {
+		if w.dynamic {
+			return true
+		}
+	}
+	return false
+}
+
+func gitIsData(args []shellWord) bool {
+	// Only a commit or tag message may be computed (git commit -m "$(cat
+	// <<'EOF' ...)"); any other expanded word could be an option.
+	for k, w := range args {
+		if !w.dynamic {
+			continue
+		}
+		message := k > 0 && oneOf(args[k-1].text, "-m", "--message", "-F", "--file") && !args[k-1].dynamic
+		if !message && !strings.HasPrefix(w.text, "--message=") {
+			return false
+		}
+	}
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i].text, "-") {
+		switch t := args[i].text; {
+		case t == "-C" && i+1 < len(args):
+			i += 2
+		case oneOf(t, "--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs"):
+			i++
+		default:
+			return false // -c, --config-env, --exec-path, --git-dir, ...
+		}
 	}
 	if i >= len(args) {
+		return true
+	}
+	sub, rest := args[i].text, args[i+1:]
+	if !gitSafeCommands[sub] {
+		return false // aliases, submodule foreach, bisect run, rebase -x, ...
+	}
+	if longOptionPrefixOf(rest, gitExecOptions...) {
 		return false
 	}
-	if !gitDataCommands[args[i].text] {
-		return true // submodule foreach, bisect run, difftool, aliases ...
-	}
-	if args[i].text == "config" {
-		return gitConfigWrites(args[i+1:])
-	}
-	for _, w := range args[i+1:] {
+	for _, w := range rest {
 		t := w.text
-		if oneOf(t, "-x", "--exec") || strings.HasPrefix(t, "--exec=") || strings.HasPrefix(t, "--upload-pack") ||
-			strings.HasPrefix(t, "--receive-pack") || strings.HasPrefix(t, "--ext-diff") || strings.HasPrefix(t, "--extcmd") {
-			return true
+		if t == "--" {
+			break // pathspecs follow
+		}
+		if len(t) < 2 || t[0] != '-' || t[1] == '-' {
+			continue
+		}
+		letters := t[1:]
+		if letters[0] == 'm' {
+			continue // -m<message>: the rest is the value
+		}
+		// -c sets configuration (clone, and copy forms elsewhere); -u names
+		// the upload-pack program for fetch and pull; -O opens a pager.
+		if strings.ContainsAny(letters, "cO") || oneOf(sub, "fetch", "pull") && strings.Contains(letters, "u") {
+			return false
 		}
 	}
-	return false
+	if sub == "config" {
+		return !gitConfigWrites(rest)
+	}
+	return true
 }
 
-// gitConfigWrites reports a git config call that sets a value (or opens an
-// editor). Aliases, core.pager, core.editor, core.sshCommand, core.hooksPath,
+// gitConfigWrites reports a git config call that sets a value or opens an
+// editor. Aliases, core.pager, core.editor, core.sshCommand, core.hooksPath,
 // diff.external, filters and credential helpers all run commands later, so
 // any write counts; reads (--get, --list, one key) do not.
 func gitConfigWrites(args []shellWord) bool {
@@ -172,8 +179,29 @@ func gitConfigWrites(args []shellWord) bool {
 	return len(sub) >= 2 // git config <key> <value>
 }
 
-// sedIsData reports whether every sed script only prints, deletes or
-// substitutes: no e command, no s///e flag, no script files.
+func positionals(args []shellWord) []string {
+	var out []string
+	for _, w := range args {
+		if !strings.HasPrefix(w.text, "-") {
+			out = append(out, w.text)
+		}
+	}
+	return out
+}
+
+// ghExtensionInstall reports `gh extension install|upgrade`, which installs
+// code from a repository deptrust cannot vet.
+func ghExtensionInstall(args []shellWord) bool {
+	sub := positionals(args)
+	return len(sub) >= 2 && oneOf(sub[0], "extension", "ext", "extensions") && oneOf(sub[1], "install", "upgrade")
+}
+
+const ghExtensionReason = "deptrust cannot vet GitHub CLI extensions: gh extension install and upgrade run code from that repository. Ask the user to install it themselves"
+
+// sedIsData accepts only -n, -E, -r, -s, -i[suffix] and -e/--expression, with
+// scripts that print, delete or substitute: no e, r or w command or flag and
+// no script files. GNU sed accepts abbreviated long options, so any other
+// long option is refused rather than matched.
 func sedIsData(args []shellWord) bool {
 	var scripts, operands []string
 	inPlace := false
@@ -181,25 +209,30 @@ func sedIsData(args []shellWord) bool {
 		t := args[i].text
 		switch {
 		case oneOf(t, "-e", "--expression"):
-			if i+1 < len(args) {
-				scripts = append(scripts, args[i+1].text)
-				i++
+			if i+1 >= len(args) {
+				return false
 			}
+			scripts = append(scripts, args[i+1].text)
+			i++
 		case strings.HasPrefix(t, "--expression="):
 			scripts = append(scripts, strings.TrimPrefix(t, "--expression="))
-		case oneOf(t, "-f", "--file") || strings.HasPrefix(t, "--file="):
-			return false
-		case t == "-i" || t == "--in-place":
+		case t == "-i" || t == "--in-place" || strings.HasPrefix(t, "-i") || strings.HasPrefix(t, "--in-place="):
 			inPlace = true
-		case strings.HasPrefix(t, "-") && len(t) > 1:
-			if strings.Contains(strings.TrimLeft(t, "-"), "f") && !strings.HasPrefix(t, "--") {
-				return false // -nf script.sed
+		case oneOf(t, "--quiet", "--silent", "--regexp-extended", "--separate"):
+		case len(t) > 1 && t[0] == '-' && t[1] != '-':
+			if strings.Trim(t[1:], "nErs") != "" {
+				return false // -f script files and anything unlisted
 			}
+		case strings.HasPrefix(t, "-") && t != "-":
+			return false
 		default:
 			operands = append(operands, t)
 		}
 	}
-	if len(scripts) == 0 && len(operands) > 0 {
+	if len(scripts) == 0 {
+		if len(operands) == 0 {
+			return false
+		}
 		// GNU reads the first operand as the script; BSD sed -i takes it as
 		// the backup suffix and the next as the script. Both must be safe.
 		if !sedScriptIsData(operands[0]) || inPlace && len(operands) > 1 && !sedScriptIsData(operands[1]) {
@@ -214,8 +247,8 @@ func sedIsData(args []shellWord) bool {
 	return true
 }
 
-// sedScriptIsData accepts addresses followed by p, d, q, n, =, s/// without the
-// e flag (w flags write a file, not run one), y///, and braces.
+// sedScriptIsData accepts addresses followed by p, d, q, n, =, s/// with
+// only g, p, i, I, m, M and number flags, y///, and braces.
 func sedScriptIsData(s string) bool {
 	i := 0
 	segment := func(delim byte) bool {
@@ -264,25 +297,100 @@ func sedScriptIsData(s string) bool {
 					return false
 				}
 			}
-			if c == 'y' {
-				continue
-			}
-			for i < len(s) && strings.IndexByte("gpiImM0123456789ew", s[i]) >= 0 {
-				switch s[i] {
-				case 'e':
-					return false
-				case 'w':
-					// The rest of the line names the file to write.
-					for i < len(s) && s[i] != '\n' {
-						i++
-					}
-					continue
-				}
+			for c == 's' && i < len(s) && strings.IndexByte("gpiImM0123456789", s[i]) >= 0 {
 				i++
+			}
+			if i < len(s) && strings.IndexByte(" \t\n;}", s[i]) < 0 {
+				return false // e and w flags, or anything unexpected
 			}
 		default:
 			return false // e, r, w, a, i, c and anything else
 		}
 	}
 	return true
+}
+
+const plantReason = "deptrust does not let a shell command write into a location whose contents run later (.git, bin or hooks directories, Makefile, shell profiles), or write a file and run it in the same command: an install could be planted there. Use the file editing tool so the change is visible, then run the file as its own command, or ask the user"
+
+// Files a tool runs or sources on its own. Manifests such as package.json are
+// left out: editing them through the shell is no different from the file
+// editing tools, and their scripts are outside what this hook vets.
+var executableNames = set(".pnpmfile.cjs", "makefile", "gnumakefile", "justfile", "taskfile.yml", "taskfile.yaml",
+	".envrc", ".bashrc", ".zshrc", ".zshenv", ".zprofile", ".profile", ".bash_profile", ".gitconfig", ".gitmodules")
+
+// executableLocation reports a path whose contents something runs later.
+func executableLocation(path string) bool {
+	// Lowercased: macOS file systems are case-insensitive, so .GIT/hooks is
+	// .git/hooks.
+	path = strings.ToLower(path)
+	clean := "/" + filepath.ToSlash(filepath.Clean(path)) + "/"
+	for _, dir := range []string{"/.git/", "/bin/", "/hooks/", "/.husky/", "/.cargo/", "/.githooks/", "/.bin/",
+		"/node_modules/", "/.config/git/", "/.config/gh/"} {
+		if strings.Contains(clean, dir) {
+			return true
+		}
+	}
+	// A script file is not listed by extension: it runs only when invoked,
+	// and invoking one is indirect, or refused if this command wrote it.
+	return executableNames[strings.ToLower(filepath.Base(path))]
+}
+
+// Programs that write files named in their arguments.
+var fileWriters = set("tee", "cp", "mv", "ln", "install", "rsync", "dd", "curl", "wget", "chmod", "unzip", "tar",
+	"bsdtar", "gtar", "patch", "sed", "perl", "awk", "gawk")
+
+// writtenPaths returns the paths a file writer may write: its path arguments
+// and option values (-o x, of=x). sed, perl and awk write only in place. URLs
+// are skipped; what curl -O names after one is caught by the cwd check.
+func writtenPaths(name string, args []shellWord) []string {
+	if !writes(name, args) {
+		return nil
+	}
+	var out []string
+	for _, w := range args {
+		t := w.text
+		if _, value, ok := strings.Cut(t, "="); ok && strings.HasPrefix(t, "-") || strings.HasPrefix(t, "of=") {
+			t = value
+		}
+		if t == "" || strings.Contains(t, "://") || strings.HasPrefix(t, "-") && !strings.Contains(t, "/") {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// writes reports a file writer that writes files in this use.
+func writes(name string, args []shellWord) bool {
+	if oneOf(name, "sed", "perl", "awk", "gawk") {
+		return shortOptionHas(args, 'i') || longOptionPrefixOf(args, "--in-place")
+	}
+	return fileWriters[name]
+}
+
+// fileOutput reports a redirection target that is a file, not a stream.
+func fileOutput(w shellWord) bool {
+	return w.text != "-" && !isDigits(w.text) && !strings.HasPrefix(w.text, "/dev/")
+}
+
+// safeOutput reports whether an output redirection target cannot plant
+// something run later: a standard stream, a file descriptor, or a plain text
+// or log file outside .git and bin directories.
+func safeOutput(w shellWord) bool {
+	t := w.text
+	if !w.literal {
+		return false
+	}
+	if t == "-" || isDigits(t) || oneOf(t, "/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty") {
+		return true
+	}
+	clean := "/" + filepath.ToSlash(filepath.Clean(t)) + "/"
+	if strings.Contains(clean, "/.git/") || strings.Contains(clean, "/bin/") || strings.Contains(clean, "/hooks/") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(t)) {
+	case ".txt", ".log", ".out", ".md", ".csv", ".diff", ".patch":
+		return true
+	}
+	return false
 }
