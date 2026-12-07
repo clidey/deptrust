@@ -403,22 +403,37 @@ pnpx @clidey/deptrust@latest install --all
 
 The hooks are `PreToolUse` hooks. They check package install commands before they run, and they also check GitHub Actions added to workflow files through agent file-edit tools. An action reference the edited file already has, at the same version, is kept rather than added and is not checked again. Without `source_context`, a hook checks GitHub Actions only for a workflow whose repository's git `origin` is on github.com, where `owner/repo@ref` resolves; in any other repository, or outside one, it refuses the change, because the reference may resolve on a GitHub Enterprise server. A hook blocks the tool call when deptrust returns `review`, `block`, or `unknown`. The installer writes user-level hook config only: `~/.codex/hooks.json` for Codex and `~/.claude/settings.json` for Claude Code.
 
-Install inspection accepts a deliberately simple format: one standalone command
-with literal package names and versions, such as `pnpm add @scope/pkg@1.2.3`,
-`pip install requests==2.32.3`, or
+The hook splits a shell command into its simple commands and looks at the
+program each one runs, so text that merely mentions an install (a `grep`
+pattern, a commit message) is not treated as one. Package installs use literal
+package names and versions, such as `pnpm add @scope/pkg@1.2.3`,
+`pip install requests==2.32.3`, `cargo update -p serde --precise 1.0.200` or
 `dotnet add package Example --version 1.0.0`. Multiple literal packages are
 supported where the package manager allows them. An omitted version means
-`latest`. The hook does not attempt to interpret shell programs.
+`latest`; `cargo update -p <name>` without `--precise` also checks the latest
+release.
 
-If an install-like command contains redirects (including `2>&1`), command
-chaining, quotes, variables, substitutions, ranges, local paths, wrappers, or
-unsupported options, the hook denies that attempt before package lookups and asks
-the agent to retry with simpler input. It never checks a partial package list and
-treats that as complete. Directory changes should be separate tool calls. Only
-the version options shown above (`--version`, or `-v` for Ruby tools) and Maven's
-`dependency:get -Dartifact=group:artifact:version` form are accepted as options;
-other necessary options and source settings require an explicit source-aware
-check, not silently removing their meaning from the install.
+Each install in a chain (`&&`, `;`, pipes, redirects such as `2>&1`) is checked.
+The project directory is the hook's `cwd`, changed by a literal `cd <path>` to
+an existing directory or by `pnpm --dir`/`-C`, `npm --prefix`, `yarn --cwd`,
+`bun --cwd`, `cargo --manifest-path` and `go -C`. Commands inside `$(...)`,
+`sh -c '...'` and heredocs fed to a shell are checked too. Builds, tests and
+other subcommands that add nothing (`cargo test`, `cargo build`, `go test`),
+lockfile installs (`pnpm install --frozen-lockfile`, `npm ci`) and lockfile
+refreshes without a package name (`cargo update`, `pnpm update`) are allowed.
+
+If an install contains quotes, variables, substitutions in package names,
+environment assignments, ranges, local paths, unsupported options, wrappers such
+as `sudo` or `xargs`, or shell syntax the hook does not follow (subshells,
+loops, comments), or runs in a directory it cannot determine, the hook denies it
+before package lookups and says what to run instead. It also denies scripts
+piped into a shell (`curl ... | sh`). It never checks a partial package list and
+treats that as complete. Only the version options shown above (`--version`, or
+`-v` for Ruby tools), Maven's `dependency:get -Dartifact=group:artifact:version`
+form, pip's `--target`, `--user` and `--upgrade`, and the lockfile-install
+options that cannot change sources (`--frozen-lockfile`, `--offline`, ...) are
+accepted; other necessary options and source settings require an explicit
+source-aware check, not silently removing their meaning from the install.
 
 This is inspection of recognized explicit package installs, not a shell security
 boundary or a complete detector of arbitrary scripts. Install commands without
