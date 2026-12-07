@@ -35,7 +35,8 @@ var pythonRE = regexp.MustCompile(`^(?:python[0-9.]*|py)$`)
 // change dependency versions. Only these are parsed as installs; every other
 // subcommand (build, test, run, check, fmt, ...) is left alone.
 var installVerbs = map[string]map[string]bool{
-	"npm":      set("install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall", "add", "update", "up", "upgrade", "udpate", "ci"),
+	"npm": set("install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall", "add", "update", "up", "upgrade", "udpate",
+		"it", "install-test", "ci", "cit", "ic", "clean-install", "install-clean", "isntall-clean", "install-ci-test"),
 	"pnpm":     set("add", "install", "i", "update", "up", "upgrade"),
 	"yarn":     set("add", "up", "upgrade", "install"),
 	"bun":      set("add", "a", "install", "i", "update"),
@@ -49,6 +50,27 @@ var installVerbs = map[string]map[string]bool{
 	"composer": set("require", "update", "upgrade", "u", "install", "i"),
 	"gem":      set("install", "update"),
 	"mvn":      set("dependency:get"),
+}
+
+// npm subcommands that install exactly what the lockfile pins and take no
+// package names.
+var npmCleanInstall = set("ci", "cit", "ic", "clean-install", "install-clean", "isntall-clean", "install-ci-test")
+
+// installVerbLike reports whether word is an install verb of the manager, or
+// starts with one of the full verbs (install-test, update-all).
+func installVerbLike(manager, word string) bool {
+	if strings.HasPrefix(word, "-") {
+		return false
+	}
+	if installVerbs[manager][word] {
+		return true
+	}
+	for _, verb := range []string{"install", "isntall", "update", "upgrade", "require", "add-"} {
+		if installVerbs[manager][strings.TrimSuffix(verb, "-")] && strings.HasPrefix(word, verb) {
+			return true // "add-" so that words like address stay allowed
+		}
+	}
+	return false
 }
 
 // Options that move the command to another project directory. The value is a
@@ -104,7 +126,9 @@ func windowsSuffixed(name string) (string, bool) {
 	return name, false
 }
 
-var mentionSplitRE = regexp.MustCompile(`[^A-Za-z0-9_.@/:=+~^%!\\-]+`)
+// Splits on = and ! too, so CMD=pnpm in a make argument and a git alias
+// '!pnpm add x' still name pnpm.
+var mentionSplitRE = regexp.MustCompile(`[^A-Za-z0-9_.@/:+~^%\\-]+`)
 
 // mentionsInstall reports whether a package manager word is followed closely
 // by one of its install verbs. It is used only where the command cannot be
@@ -168,18 +192,72 @@ func ParseInstallCommand(command string) ([]packageRequest, error) {
 }
 
 func parseShellCommand(command, cwd string) ([]hookRequest, error) {
-	e := &evaluator{}
+	e := &evaluator{vars: map[string]string{}}
 	e.run(command, dirState{path: cwd, known: true})
+	// Backstop: when the command computes what it runs (a variable as the
+	// program, eval or sh -c of a non-literal, an assignment-only command) or
+	// runs a script file, the lexer cannot see everything that executes. Keep
+	// the pre-lexer rule for those: refuse if the whole text, with recorded
+	// variable values substituted, mentions a manager and an install verb.
+	if e.err == nil && e.indirect && (legacyInstallMention(command) || legacyInstallMention(e.expand(command))) {
+		e.fail(indirectReason)
+	}
 	if e.err != nil {
 		return nil, e.err
 	}
 	return e.requests, nil
 }
 
+const indirectReason = "deptrust could not fully inspect this install command: it computes the command it runs (a variable, eval or sh -c of a variable) or runs a script file, and also mentions an install. " + retryAdvice
+
+// The detection the hook used before it lexed commands: a manager name and an
+// install verb anywhere in the text.
+var legacyInstallManagerRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:npm|pnpm|yarn|bun|pip3?|uv|cargo|go|bundle|dotnet|composer|gem|mvn)(?:\.exe|\.cmd)?(?:$|[^a-z0-9_.-])`)
+var legacyInstallVerbRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:install|i|add|update|up|upgrade|get|require|dependency:get)(?:$|[^a-z0-9_])`)
+
+func legacyInstallMention(text string) bool {
+	return legacyInstallManagerRE.MatchString(text) && legacyInstallVerbRE.MatchString(text)
+}
+
+var variableRefRE = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
+
+// expand substitutes values recorded from earlier assignments, so P=pnpm then
+// `$P add x` is seen as `pnpm add x` by the mention checks.
+func (e *evaluator) expand(text string) string {
+	if len(e.vars) == 0 || !strings.Contains(text, "$") {
+		return text
+	}
+	return variableRefRE.ReplaceAllStringFunc(text, func(ref string) string {
+		name := variableRefRE.FindStringSubmatch(ref)[1]
+		if value, ok := e.vars[name]; ok {
+			return value
+		}
+		return ref
+	})
+}
+
+func (e *evaluator) record(assignment string) {
+	name, value, _ := strings.Cut(assignment, "=")
+	e.vars[strings.TrimSuffix(name, "+")] = value
+}
+
+// mentions runs the install-mention check over words (variables expanded) and
+// any text the command reads on stdin.
+func (e *evaluator) mentions(words []shellWord, input ...string) bool {
+	texts := make([]string, 0, len(words)+len(input))
+	for _, w := range words {
+		texts = append(texts, e.expand(w.text))
+	}
+	texts = append(texts, input...)
+	return mentionsInstallText(strings.Join(texts, " "))
+}
+
 type evaluator struct {
 	requests []hookRequest
 	err      error
 	depth    int
+	vars     map[string]string
+	indirect bool
 }
 
 func (e *evaluator) fail(reason string) {
@@ -215,7 +293,18 @@ func (e *evaluator) script(script *shellScript, dir dirState) {
 		for _, nested := range c.nested {
 			e.script(nested, dir) // substitutions run in a subshell
 		}
-		next, changed := e.command(c, dir, fromPipe)
+		var input []string
+		if fromPipe {
+			// What a pipe feeds this command, as far as the previous command's
+			// words tell (echo pnpm add x | xargs ...).
+			for _, w := range script.commands[k-1].words {
+				input = append(input, e.expand(w.text))
+			}
+		}
+		if c.stdinText != nil {
+			input = append(input, *c.stdinText)
+		}
+		next, changed := e.command(c, dir, fromPipe, strings.Join(input, " "))
 		if e.err != nil {
 			return
 		}
@@ -229,36 +318,65 @@ func (e *evaluator) script(script *shellScript, dir dirState) {
 }
 
 // command inspects one simple command and returns the directory it changes to.
-func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool) (dirState, bool) {
+func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool, input string) (dirState, bool) {
 	words := c.words
 	assigned := false
 	for len(words) > 0 && assignmentRE.MatchString(words[0].text) {
 		assigned = true
+		e.record(words[0].text)
 		words = words[1:]
+	}
+	if len(words) == 0 && assigned {
+		e.indirect = true // P=pnpm; the value may be run later
+		return dir, false
 	}
 	for len(words) > 0 {
 		exe := words[0]
 		if !exe.literal {
-			// A computed program name: refuse only if it looks like an install.
-			if wordsMentionInstall(words) {
+			// A computed program name: refuse if it may be a manager asked to
+			// install ($PM install x), whatever its value.
+			e.indirect = true
+			if e.mentions(words, input) {
 				e.fail(simpleInstallReason)
+				return dir, false
+			}
+			for _, w := range words[1:] {
+				for _, verbs := range installVerbs {
+					if verbs[w.text] {
+						e.fail(simpleInstallReason)
+						return dir, false
+					}
+				}
 			}
 			return dir, false
 		}
 		name := commandName(exe.text)
+		if strings.ContainsAny(exe.text, `/\`) && installVerbs[name] == nil {
+			e.indirect = true // ./scripts/setup.sh runs a file the hook does not read
+		}
 		switch {
 		case oneOf(name, "command", "builtin", "exec", "nohup", "time", "!", "noglob", "nocorrect"):
 			if len(words) > 1 && strings.HasPrefix(words[1].text, "-") {
 				if name == "command" && oneOf(words[1].text, "-v", "-V") {
 					return dir, false // only looks the name up
 				}
-				if wordsMentionInstall(words[1:]) {
+				if e.mentions(words[1:], input) {
 					e.fail(runnerReason(name))
 				}
 				return dir, false
 			}
 			words = words[1:] // runs the rest as a command
 			continue
+		case oneOf(name, "export", "declare", "typeset", "local", "readonly", "alias"):
+			for _, w := range words[1:] {
+				if assignmentRE.MatchString(w.text) {
+					e.record(w.text)
+				}
+			}
+			e.indirect = true
+			if name == "alias" && e.mentions(words[1:]) {
+				e.fail(runnerReason(name))
+			}
 		case name == "cd" || name == "pushd":
 			return changeDir(words[1:], dir), true
 		case name == "popd":
@@ -268,6 +386,7 @@ func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool) (dirSta
 		case name == "eval":
 			e.evalWords(words[1:], dir)
 		case name == "source" || name == ".":
+			e.indirect = true // runs a script file
 			for _, w := range words[1:] {
 				if w.procSubst {
 					e.fail(pipedShellReason(name))
@@ -278,29 +397,47 @@ func (e *evaluator) command(c shellCommand, dir dirState, fromPipe bool) (dirSta
 		case pythonRE.MatchString(name) || interpreters[name]:
 			if fromPipe && (len(words) == 1 || words[1].text == "-") {
 				e.fail(pipedShellReason(name))
-			} else if wordsMentionInstall(words[1:]) {
-				// Inline code (python -c, node -e) that runs an install.
+			} else if e.mentions(words[1:], input) {
+				// Inline code (python -c, node -e) or a heredoc that runs an install.
 				e.fail(runnerReason(name))
 			}
 		case commandRunners[name]:
+			e.indirect = true // runs a command the hook may not see in full
 			for _, w := range words[1:] {
 				if fromPipe && shells[commandName(w.text)] {
 					e.fail(pipedShellReason(name + " " + w.text)) // curl ... | sudo bash
 					return dir, false
 				}
 			}
-			if wordsMentionInstall(words[1:]) {
+			if e.mentions(words[1:], input) {
 				e.fail(runnerReason(name))
+			}
+		case dataPrograms[name]:
+			// Its arguments and input are data (a grep pattern, a commit
+			// message) unless it is used in a form that runs commands.
+			if name == "gh" && ghExtensionInstall(words[1:]) {
+				e.fail(ghExtensionReason)
+			} else if dataProgramExecutes(name, words[1:]) {
+				e.indirect = true
+				if e.mentions(words[1:], input) {
+					e.fail(runnerReason(name))
+				}
 			}
 		default:
 			if base, suffixed := windowsSuffixed(name); suffixed {
-				if _, ok := installVerbs[base]; ok && wordsMentionInstall(words) {
+				if _, ok := installVerbs[base]; ok && e.mentions(words, input) {
 					e.fail(runnerReason(name))
 				}
 				return dir, false
 			}
 			if _, ok := installVerbs[name]; ok {
 				e.manager(name, words[1:], dir, assigned)
+				return dir, false
+			}
+			// An unrecognised program may run its arguments or input as a
+			// command (make, just, task, run0, a wrapper this list lacks).
+			if e.mentions(words[1:], input) {
+				e.fail(runnerReason(name))
 			}
 		}
 		return dir, false
@@ -362,7 +499,8 @@ func (e *evaluator) evalWords(args []shellWord, dir dirState) {
 	parts := make([]string, len(args))
 	for i, w := range args {
 		if !w.literal {
-			if wordsMentionInstall(args) {
+			e.indirect = true
+			if e.mentions(args) {
 				e.fail(simpleInstallReason)
 			}
 			return
@@ -407,7 +545,8 @@ func (e *evaluator) shell(name string, words []shellWord, c shellCommand, dir di
 		}
 		script := words[positional]
 		if !script.literal {
-			if mentionsInstallText(script.text) {
+			e.indirect = true
+			if mentionsInstallText(e.expand(script.text)) {
 				e.fail(simpleInstallReason)
 			}
 			return
@@ -419,6 +558,7 @@ func (e *evaluator) shell(name string, words []shellWord, c shellCommand, dir di
 		if words[positional].procSubst {
 			e.fail(pipedShellReason(name))
 		}
+		e.indirect = true
 		return // runs a script file
 	}
 	if c.stdinText != nil {
@@ -546,13 +686,13 @@ func parseManager(name string, args []shellWord) (managerCall, error) {
 				return managerCall{}, errors.New(runnerReason(name + " " + verb))
 			}
 		}
-		if len(lead) > 0 {
-			// An unknown leading option might take the next word as its value,
-			// hiding the real subcommand.
-			for _, w := range rest {
-				if installVerbs[name][w.text] {
-					return retry()
-				}
+		// Fail closed: an option this parser does not know may take the next
+		// word as its value and hide the real subcommand, and some managers
+		// nest one (yarn global add). Refuse when any later word is an install
+		// verb of this manager or starts like one (npm install-test).
+		for _, w := range rest[verbAt:] {
+			if installVerbLike(name, w.text) {
+				return retry()
 			}
 		}
 		return call, nil
@@ -607,7 +747,7 @@ func parseManager(name string, args []shellWord) (managerCall, error) {
 			}
 		}
 		return call, nil
-	case name == "npm" && verb == "ci":
+	case name == "npm" && npmCleanInstall[verb]:
 		return retry() // ci takes no package names
 	case oneOf(name, "pip", "pip3"):
 		// --target, --user and --upgrade choose where and whether to install,
@@ -709,7 +849,7 @@ func parseStrictInstall(fields []string) ([]packageRequest, error) {
 	}
 	switch manager {
 	case "npm":
-		if !installVerbs["npm"][verb] || verb == "ci" {
+		if !installVerbs["npm"][verb] || npmCleanInstall[verb] {
 			return retry()
 		}
 	case "pnpm":

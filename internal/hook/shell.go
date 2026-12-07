@@ -289,7 +289,7 @@ func deny(out io.Writer, reason string) error {
 }
 
 func parseNPM(args []string) []packageRequest {
-	if len(args) == 0 || !installVerbs["npm"][args[0]] || args[0] == "ci" {
+	if len(args) == 0 || !installVerbs["npm"][args[0]] || npmCleanInstall[args[0]] {
 		return nil
 	}
 	return parseNameSpecs("npm", args[1:])

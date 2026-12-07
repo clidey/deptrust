@@ -50,6 +50,8 @@ func TestSimpleInstallLiteralRequests(t *testing.T) {
 		{"python -m pip install requests", []packageRequest{{"pypi", "requests", "latest"}}},
 		{"python3 -m pip install --target /tmp/site requests==2.32.3", []packageRequest{{"pypi", "requests", "2.32.3"}}},
 		{"npm isntall lodash@4.17.21", []packageRequest{{"npm", "lodash", "4.17.21"}}},
+		{"npm install-test lodash@4.17.21", []packageRequest{{"npm", "lodash", "4.17.21"}}},
+		{"npm cit", nil},
 		{"cargo update -p serde_json --precise 1.0.157", []packageRequest{{"cargo", "serde_json", "1.0.157"}}},
 		{"cargo update --package=serde_json@1.0.154 --precise=1.0.157", []packageRequest{{"cargo", "serde_json", "1.0.157"}}},
 		{"cargo update -p serde_json", []packageRequest{{"cargo", "serde_json", "latest"}}},
