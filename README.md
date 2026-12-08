@@ -403,45 +403,83 @@ pnpx @clidey/deptrust@latest install --all
 
 The hooks are `PreToolUse` hooks. They check package install commands before they run, and they also check GitHub Actions added to workflow files through agent file-edit tools. An action reference the edited file already has, at the same version, is kept rather than added and is not checked again. Without `source_context`, a hook checks GitHub Actions only for a workflow whose repository's git `origin` is on github.com, where `owner/repo@ref` resolves; in any other repository, or outside one, it refuses the change, because the reference may resolve on a GitHub Enterprise server. A hook blocks the tool call when deptrust returns `review`, `block`, or `unknown`. The installer writes user-level hook config only: `~/.codex/hooks.json` for Codex and `~/.claude/settings.json` for Claude Code.
 
-The hook splits a shell command into its simple commands and looks at the
-program each one runs, so text that merely mentions an install (a `grep`
-pattern, a commit message) is not treated as one. Package installs use literal
-package names and versions, such as `pnpm add @scope/pkg@1.2.3`,
-`pip install requests==2.32.3`, `cargo update -p serde --precise 1.0.200` or
-`dotnet add package Example --version 1.0.0`. Multiple literal packages are
-supported where the package manager allows them. An omitted version means
-`latest`; `cargo update -p <name>` without `--precise` also checks the latest
-release.
+The shell hook fails closed: it allows a command only if it fully understands
+it, and refuses everything else with a message saying how to run it as simple
+separate commands. It reads a small subset of shell syntax the way zsh (as
+Claude Code runs it) and bash both read it: simple commands joined by `&&`,
+`||`, `;`, `|` and line breaks, quotes, backslash escapes, plain `$NAME`,
+`${NAME}` and `$?`, one level of `$(...)`, redirections to files, heredocs with
+a plain delimiter, here-strings, `#` comments (checked both as comments and as
+text) and `for NAME in WORDS; do ...; done`. Anything else is refused:
+`$'...'`, `${...}` operators and zsh flags, `$((...))`, `$[...]`, backquotes,
+nested substitutions, process substitution, subshells, `{ }`, `if`, `case`,
+`while` and other keywords, zsh `>!` redirections, `setopt`, `eval` of
+computed code, `exec`, `read`, `alias` and the other shell builtins that change
+what later commands run.
 
-Each install in a chain (`&&`, `;`, pipes, redirects such as `2>&1`) is checked.
-The project directory is the hook's `cwd`, changed by a literal `cd <path>` to
-an existing directory or by `pnpm --dir`/`-C`, `npm --prefix`, `yarn --cwd`,
-`bun --cwd`, `cargo --manifest-path` and `go -C`. Commands inside `$(...)`,
-`sh -c '...'` and heredocs fed to a shell are checked too. Builds, tests and
-other subcommands that add nothing (`cargo test`, `cargo build`, `go test`),
-lockfile installs (`pnpm install --frozen-lockfile`, `npm ci`) and lockfile
-refreshes without a package name (`cargo update`, `pnpm update`) are allowed.
+Each simple command is then classified by its literal program name; a name
+that is computed in any way (a variable, substitution, glob, quotes or
+backslashes) is refused. Package managers are parsed precisely: literal
+package names and versions such as `pnpm add -D @scope/pkg@1.2.3`,
+`pip install requests==2.32.3`, `cargo add serde@1.0.228 --features derive`,
+`cargo update -p serde --precise 1.0.200`, `go get -u golang.org/x/text@v0.31.0`
+or `dotnet add package Example --version 1.0.0` are checked (an omitted version
+means `latest`). Commands that download and run a package are vetted the same
+way: `npx`, `pnpx`, `bunx`, `npm exec`, `pnpm dlx`, `yarn dlx`, `npm|pnpm|yarn|bun
+create` (as `create-<name>`), `deno run npm:...`, `go run pkg@version`, `uvx`,
+`pipx`, `corepack`, `yarn set version`, `pnpm self-update`, `volta`,
+`cargo binstall`, `cargo upgrade -p name@version`, `dotnet tool install` and
+`dotnet new install`, and the command a downloaded tool runs is followed.
+Package-manager configuration commands (`npm config set`, `go env -w`, `npm pkg
+set`) are refused, and before checking an npm-registry package the hook reads
+the `.npmrc` files up to the root (including a pnpm workspace root's),
+`.yarnrc`, `.yarnrc.yml`, `bunfig.toml` and `npm_config_*` variables, and for Go
+the `go env` proxy and checksum settings, refusing as `unknown` when they select
+another registry or an older release.
 
-If an install contains quotes, variables, substitutions in package names,
-environment assignments, ranges, local paths, unsupported options, wrappers such
-as `sudo` or `xargs`, or shell syntax the hook does not follow (subshells,
-loops, comments), or runs in a directory it cannot determine, the hook denies it
-before package lookups and says what to run instead. It also denies scripts
-piped into a shell (`curl ... | sh`), commands whose program or `sh -c`/`eval`
-code is computed, and writes into places that run later (`.git`, `bin` and hooks
-directories, shell profiles) or of a file the same command then runs. Text that
-mentions an install is treated as data only for an allowlist of plain read and
-git forms; any other program, option, environment prefix or redirect makes the
-hook refuse a command that mentions an install anywhere. It never checks a partial package list and
-treats that as complete. Only the version options shown above (`--version`, or
-`-v` for Ruby tools), Maven's `dependency:get -Dartifact=group:artifact:version`
-form, pip's `--target`, `--user` and `--upgrade`, and the lockfile-install
-options that cannot change sources (`--frozen-lockfile`, `--offline`, ...) are
-accepted; other necessary options and source settings require an explicit
-source-aware check, not silently removing their meaning from the install.
+Each install in a chain is checked, in the directory it runs in: the hook's
+`cwd`, changed by a literal `cd <path>` to an existing directory or by
+`pnpm --dir`/`-C`, `npm --prefix`, `yarn --cwd`, `bun --cwd`,
+`cargo --manifest-path` and `go -C`. Lockfile installs (`pnpm install
+--frozen-lockfile`, `npm ci`), lockfile refreshes without a package name
+(`cargo update`, `pnpm update`, `go get -u ./...`) and builds and tests are
+allowed. Package-manager commands that cannot be checked (`go mod tidy`,
+`composer update` without names, `uv lock --upgrade`, `npm audit fix`, `pnpm
+link`, `bundle lock --update`, system package managers) are refused.
 
-This is inspection of recognized explicit package installs, not a shell security
-boundary or a complete detector of arbitrary scripts. Install commands without
+Other programs are handled by kind. An allowlist of read-only programs (`cat`,
+`grep`, `rg`, `jq`, `ls`, `sed` without `e`, `r` or `w` commands, ...), git in
+its ordinary subcommands, `gh pr|issue create|edit|comment` and `make`/`just`
+build and test targets treat their arguments as data, so a commit message or
+PR body that mentions an install is fine. Shells, `eval`, `source` and `trap`
+are followed into the literal code they run, including script files, which the
+hook reads; a shell reading a pipe, a file on stdin or a computed here-string
+is refused. `env`, `nice`, `timeout`, `xargs` and `find -exec` are followed
+into the command they run; `sudo`, `ssh`, `docker` and other runners are
+refused. Inline interpreter code is refused, except Python that imports only
+modules that cannot run processes or write files and no local file shadows.
+Any other program is allowed only with literal arguments that do not mention an
+install. Environment assignments must be literal and may not set variables
+that make programs load or run code or change package sources (`BASH_ENV`,
+`LD_*`, `DYLD_*`, `GIT_*`, `PATH`, `EDITOR`, `NODE_OPTIONS`, `npm_config_*`,
+`PIP_*`, `GOFLAGS`, ...), and no environment prefix is allowed on a package
+manager.
+
+Writes (redirections, `tee`, `cp`, `mv`, `ln`, `rsync`, `dd`, `sed -i`,
+`curl -o`, `wget`, `git --output`, `git format-patch -o`, archive extraction)
+must name a literal path, and may not go where something runs or loads it later:
+`.git`, hooks and bin directories, home dotfiles and dot-directories, shell
+profiles, `.envrc`, Makefiles and task files, package manifests, lockfiles and
+registry settings, tool configs, and editor and agent settings. Archive
+extraction, recursive copies and patches need a literal destination that is not
+the working directory, one of its parents or a repository root. A command may
+not write a file and then run, source or chmod it, or build or test after
+writing code. Malformed hook input is refused.
+
+This vets package installs; it is not a sandbox. Builds and tests (`go test`,
+`cargo build`, `make test`, `pnpm test`) run the project's own code, programs
+the hook does not know may run commands it cannot see, and native binaries run
+by path are not inspected. Install commands without
 explicit package names do not audit the manifest or lockfile. Unknown tools,
 aliases and dynamically constructed command names are outside this hook's
 coverage; use explicit checks for their dependencies.
