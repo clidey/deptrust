@@ -163,7 +163,7 @@ var auditCases = []struct {
 	{inWeb, `npm rebuild`, ""},
 	{inWeb, `pnpm rebuild`, ""},
 	{inWeb, `mvn org.codehaus.mojo:exec-maven-plugin:3.1.0:exec`, ""},
-	{inWeb, `docker run --rm node:20 sh -c 'pnpm add lodash@4.17.20'`, ""},
+	{inWeb, `docker run --rm node:20 sh -c 'pnpm add lodash@4.17.20'`, "npm lodash 4.17.20"},
 	{inWeb, `brew install wget`, ""},
 	{inWeb, `dotnet tool run dotnet-ef`, ""},
 	{inWeb, `gem exec rails`, ""},

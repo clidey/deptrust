@@ -241,6 +241,9 @@ var lockfileInstallOptions = set("--frozen-lockfile", "--prefer-frozen-lockfile"
 	"--no-fund", "--no-dev", "-q", "--quiet", "--frozen", "--locked", "--check-files", "--pure-lockfile")
 
 func (m *managerArgs) lockfileInstall(options []string) {
+	if m.e.remote {
+		return // the container's or host's own lockfile
+	}
 	for _, v := range options {
 		if !lockfileInstallOptions[v] {
 			m.refuse()
@@ -413,6 +416,9 @@ func (m *managerArgs) yarnVersion(rest []string) {
 
 // runScript allows a package.json script only for build and test names.
 func (m *managerArgs) runScript(script string) {
+	if m.e.remote {
+		return // a script in a container or on another host
+	}
 	if m.e.trustedScript(m.dir, script) {
 		m.e.trustRuns++
 		return // package.json is tracked unchanged by git

@@ -70,7 +70,7 @@ var shellBuiltins = set("alias", "autoload", "bg", "bind", "bindkey", "break", "
 
 // Programs that run a command given in their arguments and are not followed.
 var commandRunners = set("sudo", "doas", "su", "run0", "pkexec", "chroot", "arch", "script", "watch", "caffeinate",
-	"ssh", "docker", "podman", "nerdctl", "kubectl", "nix", "nix-shell", "nix-build", "devbox", "direnv", "mise", "asdf",
+	"nix", "nix-shell", "nix-build", "devbox", "direnv", "mise", "asdf",
 	"rtx", "cross-env", "dotenv", "dotenvx", "watchexec", "entr", "nodemon", "concurrently", "npm-run-all", "run-s",
 	"run-p", "parallel", "flock", "chronic", "unbuffer", "setsid", "taskset", "ionice", "chrt", "strace", "ltrace",
 	"dtruss", "gdb", "lldb", "valgrind", "perf", "hyperfine", "systemd-run", "launchctl", "open", "tmux", "screen",

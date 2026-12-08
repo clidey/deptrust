@@ -47,6 +47,9 @@ type hookRequest struct {
 	Manager    string
 	Dir        string
 	DirUnknown bool
+	// Remote: installed in a container or on another host, so only the
+	// public registry can be checked.
+	Remote bool
 }
 
 type evaluator struct {
@@ -61,6 +64,9 @@ type evaluator struct {
 	trustCache map[string]bool
 	trustRuns  int
 	mutated    bool
+	// remote: the evaluator reads a command that runs in a container or on
+	// another host; only its installs are checked.
+	remote bool
 }
 
 func (e *evaluator) assign(name string) {
@@ -220,7 +226,7 @@ func (e *evaluator) command(c shellCommand, ctx evalCtx) dirState {
 	}
 	trustedBefore := e.trustRuns
 	next := e.simple(c.assigns, c.words, evalCtx{dir: ctx.dir, stdin: stdin})
-	e.noteMutation(c, trustedBefore)
+	e.noteMutation(c, trustedBefore, next)
 	return next
 }
 
@@ -334,6 +340,8 @@ func (e *evaluator) simple(assigns []assignment, words []shellWord, ctx evalCtx)
 		e.refuse(notUnderstood("the shell builtin " + name + " can change how later commands run or evaluate its arguments"))
 	case wrappers[name]:
 		e.wrapper(name, assigns, args, ctx)
+	case remoteClients[name]:
+		e.remoteClient(name, args, ctx)
 	case commandRunners[name]:
 		e.refuse(runnerReason(name))
 	case isInterpreter(name):

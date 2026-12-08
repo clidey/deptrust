@@ -455,8 +455,16 @@ PR body that mentions an install is fine. Shells, `eval`, `source` and `trap`
 are followed into the literal code they run, including script files, which the
 hook reads; a shell reading a pipe, a file on stdin or a computed here-string
 is refused. `env`, `nice`, `timeout`, `xargs` and `find -exec` are followed
-into the command they run; `sudo`, `ssh`, `docker` and other runners are
-refused. Inline interpreter code is refused, except Python that imports only
+into the command they run; `sudo`, `nix` and other local runners are refused.
+Commands that `kubectl exec|run|debug`, `docker|podman exec`, `docker run`,
+`docker compose exec`, `ssh` and `gcloud compute ssh --command` run in a
+container or on another host are allowed; their package installs are checked
+against the public registry like local ones and refused when they cannot be
+read (a computed command, a remote shell reading a pipe). The clients' own
+options are still checked for local effects: `--kubeconfig` and `docker
+--config` (credential plugins), `ssh -o ProxyCommand`, `-F` and `-E`, writable
+`docker run` host mounts, `--privileged`, `docker compose run|up|build`, and
+`kubectl cp` or `docker cp` into a location that runs later. Inline interpreter code is refused, except Python that imports only
 modules that cannot run processes or write files and no local file shadows.
 Any other program is allowed only with literal arguments that do not mention an
 install. A script git tracks unchanged (the working copy, the index and `HEAD`

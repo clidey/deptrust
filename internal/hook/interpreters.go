@@ -47,7 +47,7 @@ func (e *evaluator) nodeFile(name string, args []shellWord, ctx evalCtx) {
 	i := 0
 	for i < len(args) {
 		t, ok := args[i].literal()
-		if !ok || !oneOf(t, "--no-warnings", "--enable-source-maps", "--trace-warnings", "--trace-uncaught", "--no-deprecation") {
+		if !ok || !oneOf(t, "--no-warnings", "--enable-source-maps", "--trace-warnings", "--trace-uncaught", "--no-deprecation", "--test") {
 			break
 		}
 		i++

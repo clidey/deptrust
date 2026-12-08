@@ -169,7 +169,7 @@ var nonMutatingGit = set("status", "log", "diff", "show", "ls-files", "ls-tree",
 
 // noteMutation records a command that may change files, unless it is known
 // not to or it ran a trusted script.
-func (e *evaluator) noteMutation(c shellCommand, trustedBefore int) {
+func (e *evaluator) noteMutation(c shellCommand, trustedBefore int, next dirState) {
 	if len(c.assigns) > 0 {
 		e.mutated = true // a variable can change how a script or git resolves
 		return
@@ -202,6 +202,9 @@ func (e *evaluator) noteMutation(c shellCommand, trustedBefore int) {
 			e.mutated = true
 		}
 		return
+	}
+	if (name == "cd" || name == "pushd") && next.known && next.path != "" {
+		return // a literal cd to an existing directory: paths after it resolve exactly
 	}
 	if !nonMutating[name] {
 		e.mutated = true

@@ -79,6 +79,7 @@ func TestTrackedScriptsAndTasksRun(t *testing.T) {
 		`bash scripts/run.sh`,
 		`./scripts/run.sh`,
 		`node scripts/x.mjs`,
+		`node --test scripts/x.mjs`,
 		`make deploy`,
 		`make`,
 		`pnpm run setup`,
@@ -86,6 +87,7 @@ func TestTrackedScriptsAndTasksRun(t *testing.T) {
 		`yarn run setup`,
 		`python3 scripts/tool.py && git status && git log -1`,
 		`git status && python3 scripts/tool.py | head -5`,
+		`cd scripts && python3 tool.py`,
 	} {
 		t.Run(command, func(t *testing.T) {
 			allow := &fakeChecker{recommendation: risk.RecommendationAllow}
@@ -131,7 +133,8 @@ func TestUntrackedOrChangedScriptsAreInspected(t *testing.T) {
 		`FOO=1 python3 scripts/tool.py`,
 		`FOO=1; python3 scripts/tool.py`,
 		`set -e; python3 scripts/tool.py`,
-		`cd scripts && python3 tool.py`,
+		`cd $DIR && python3 scripts/tool.py`,
+		`cd missing; python3 scripts/tool.py`,
 		`alias python3=sh; python3 scripts/tool.py`,
 		`unset HOME; python3 scripts/tool.py`,
 		`git log -1 --output=scripts/tool.py; python3 scripts/tool.py`,

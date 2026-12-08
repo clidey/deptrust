@@ -65,6 +65,23 @@ func runShell(ctx context.Context, service packageChecker, in io.Reader, out io.
 		query.BundlerLock = input.SourceContext.BundlerLock
 		query.SourceFile = input.SourceContext.SourceFile
 		explicit := query.ProjectDir != "" || query.NuGetConfig != "" || query.BundlerLock != "" || query.SourceFile != ""
+		if request.Remote && !explicit {
+			// In a container or on another host: its configuration is not
+			// visible, so only ecosystems with one public registry are checked.
+			switch query.Ecosystem {
+			case models.EcosystemNPM, models.EcosystemCargo, models.EcosystemGo, models.EcosystemNuGet:
+			default:
+				return deny(out, "deptrust requires explicit source_context for this package manager; effective inherited sources cannot be inferred from cwd")
+			}
+			result, err := service.CheckPackage(ctx, query)
+			if err != nil {
+				return deny(out, fmt.Sprintf("deptrust could not check %s %s: %v", request.Name, request.Version, err))
+			}
+			if result.Recommendation != risk.RecommendationAllow {
+				return deny(out, fmt.Sprintf("deptrust blocked %s %s@%s: recommendation=%s; %s", request.Ecosystem, request.Name, result.Version, result.Recommendation, result.Summary))
+			}
+			continue
+		}
 		if !explicit && request.DirUnknown && query.Ecosystem != models.EcosystemGo {
 			return deny(out, unknownDirReason)
 		}
