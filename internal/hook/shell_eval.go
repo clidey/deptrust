@@ -215,6 +215,7 @@ func (e *evaluator) command(c shellCommand, ctx evalCtx) dirState {
 			return ctx.dir
 		}
 		e.assignments(c.assigns)
+		e.mutated = true // a shell variable can change how a trusted script resolves
 		return ctx.dir
 	}
 	trustedBefore := e.trustRuns

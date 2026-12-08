@@ -85,7 +85,7 @@ func TestTrackedScriptsAndTasksRun(t *testing.T) {
 		`npm run setup`,
 		`yarn run setup`,
 		`python3 scripts/tool.py && git status && git log -1`,
-		`cd scripts && python3 tool.py`,
+		`git status && python3 scripts/tool.py | head -5`,
 	} {
 		t.Run(command, func(t *testing.T) {
 			allow := &fakeChecker{recommendation: risk.RecommendationAllow}
@@ -122,6 +122,18 @@ func TestUntrackedOrChangedScriptsAreInspected(t *testing.T) {
 		`GIT_DIR=/tmp/x python3 scripts/tool.py`,
 		`cd other && python3 tool.py`,
 		`sed -i '' s/true/false/ extra.mk && make deploy`,
+		`sed -i '' 1d scripts/tool.py; python3 scripts/tool.py`,
+		`sed -n 'w scripts/tool.py' notes.txt; python3 scripts/tool.py`,
+		`sort -o scripts/tool.py notes.txt; python3 scripts/tool.py`,
+		`tree -o scripts/tool.py; python3 scripts/tool.py`,
+		`export PYTHONPATH=. && python3 scripts/tool.py`,
+		`export FOO=1 && python3 scripts/tool.py`,
+		`FOO=1 python3 scripts/tool.py`,
+		`FOO=1; python3 scripts/tool.py`,
+		`set -e; python3 scripts/tool.py`,
+		`cd scripts && python3 tool.py`,
+		`alias python3=sh; python3 scripts/tool.py`,
+		`unset HOME; python3 scripts/tool.py`,
 	} {
 		t.Run(command, func(t *testing.T) {
 			allow := &fakeChecker{recommendation: risk.RecommendationAllow}

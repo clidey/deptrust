@@ -152,15 +152,16 @@ func (e *evaluator) trackedFile(p string) bool {
 
 const trustedMutationReason = "deptrust runs a script or task unread only because git tracks it unchanged, and this command also runs something that may change files, which could change that script before it runs. Run the script as its own command. " + retryAdvice
 
-// Programs and builtins that cannot change files (their writes, such as
-// redirections and sed -i, are recorded separately).
+// Programs and builtins that have no option that writes a file, runs a
+// program or changes how later commands resolve (their redirections are
+// recorded separately). Programs with such options (sed, sort, rg, tree,
+// date), directory changes and variable assignments count as changes.
 var nonMutating = set("cat", "head", "tail", "wc", "ls", "cut", "tr", "comm", "cmp", "column", "nl", "fold", "paste", "rev",
 	"stat", "du", "df", "basename", "dirname", "realpath", "readlink", "shasum", "sha1sum", "sha256sum", "sha512sum", "md5",
 	"md5sum", "b2sum", "cksum", "od", "hexdump", "strings", "diff", "jq", "grep", "egrep", "fgrep", "printenv", "sleep",
 	"whoami", "id", "uname", "ps", "pgrep", "tac", "expand", "unexpand", "fmt", "pr", "seq", "nproc", "getconf", "locale",
 	"tty", "users", "groups", "uptime", "sw_vers", "true", "false", "echo", "printf", "test", "[", "pwd", "which", "type",
-	"whence", "command", ":", "exit", "return", "shift", "set", "export", "unset", "cd", "pushd", "popd", "sed", "rg",
-	"sort", "uniq", "xxd", "tree", "file", "date")
+	"whence", "command", ":")
 
 var nonMutatingGit = set("status", "log", "diff", "show", "ls-files", "ls-tree", "ls-remote", "rev-parse", "blame",
 	"grep", "describe", "shortlog", "rev-list", "cat-file", "merge-base", "reflog", "show-ref", "for-each-ref", "name-rev",
@@ -169,10 +170,15 @@ var nonMutatingGit = set("status", "log", "diff", "show", "ls-files", "ls-tree",
 // noteMutation records a command that may change files, unless it is known
 // not to or it ran a trusted script.
 func (e *evaluator) noteMutation(c shellCommand, trustedBefore int) {
+	if len(c.assigns) > 0 {
+		e.mutated = true // a variable can change how a script or git resolves
+		return
+	}
 	if e.trustRuns > trustedBefore || c.loop != nil {
 		return // a trusted script's own effects are trusted; a loop's commands were noted
 	}
 	if len(c.words) == 0 {
+		e.mutated = true
 		return
 	}
 	name, _, ok := programName(c.words[0])
