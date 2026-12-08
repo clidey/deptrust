@@ -1,43 +1,77 @@
 package hook
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 )
 
-// This lexer follows enough POSIX shell syntax to find the executable of each
-// simple command, what its words are, which directory it runs in, and which
-// commands run inside substitutions, heredocs fed to a shell, or `sh -c`.
-// Anything it does not model (subshells, brace groups, control flow, comments,
-// unterminated quotes) marks the whole command complex; callers then refuse it
-// if it mentions an install anywhere, as the hook did before it lexed commands.
+// The lexer accepts a small subset of shell syntax that zsh (as Claude Code
+// runs it) and bash read the same way, and models it exactly: simple
+// commands joined by && || ; | and newlines, single and double quotes,
+// backslash escapes, plain $NAME, ${NAME} and $?, one level of $(...),
+// redirections to files and file descriptors, heredocs with a plain
+// delimiter, here-strings, # comments and `for NAME in WORDS; do ...; done`.
+// Anything else is not understood, and the hook refuses the command rather
+// than guessing what the shell would run.
+
+type partKind int
+
+const (
+	partLit   partKind = iota // literal text
+	partParam                 // $NAME, ${NAME} or $?; its value is not known here
+	partSubst                 // $(...)
+)
+
+type wordPart struct {
+	kind   partKind
+	text   string // the literal text, or the parameter name
+	quoted bool   // from quotes or a backslash escape
+	sub    *shellScript
+}
 
 type shellWord struct {
-	text      string
-	literal   bool // the shell passes text unchanged: no expansion, escape or glob
-	quoted    bool // some part was quoted
-	tilde     bool // starts with an unquoted ~
-	procSubst bool // contains <(...) or >(...)
-	// dynamic: an expansion other than a leading ~ (variable, substitution,
-	// glob, brace, escape); subst: a command or process substitution, whose
-	// output the hook cannot know.
-	dynamic bool
-	subst   bool
+	parts []wordPart
+	raw   string // the source text
+	// glob: an unquoted * ? [ ] { } or a ~ that does not expand to $HOME, so
+	// the shell may turn the word into other words.
+	glob bool
+	// tilde: starts with an unquoted ~ that expands to $HOME (~ or ~/...).
+	tilde bool
+}
+
+type redirect struct {
+	op     string // < > >> >| &> &>> >& <& << <<- <<<
+	fd     int    // the explicit descriptor, or -1
+	target shellWord
+	body   *string // heredoc body
+}
+
+type assignment struct {
+	name  string
+	value shellWord
+}
+
+type forLoop struct {
+	name  string
+	items []shellWord
+	body  *shellScript
 }
 
 type shellCommand struct {
-	words     []shellWord
-	nested    []*shellScript // command and process substitutions; they run too
-	op        string         // operator after this command: && || ; | |& & or ""
-	stdinText *string        // heredoc or here-string fed to stdin
-	outputs   []shellWord    // targets of output redirections (>, >>, &>, <>)
+	assigns []assignment
+	words   []shellWord
+	redirs  []redirect
+	loop    *forLoop
+	op      string // operator after this command: && || ; | or ""
 }
 
 type shellScript struct {
 	commands []shellCommand
 }
 
-type heredoc struct {
+type pendingHeredoc struct {
+	depth     int // the $(...) nesting it was started at
 	delim     string
 	stripTabs bool
 	quoted    bool
@@ -45,80 +79,72 @@ type heredoc struct {
 }
 
 type shellLexer struct {
-	s       string
-	i       int
-	complex bool
-	pending []heredoc
-	depth   int
-	// inBackquote counts open backquote substitutions; a backquote inside one
-	// closes it rather than opening another.
-	inBackquote int
+	s           string
+	i           int
+	err         error
+	pending     []pendingHeredoc
+	substDepth  int
+	loopDepth   int
+	hashLiteral bool // read # as an ordinary character, not a comment
+	comment     bool // the input has a # comment
 }
 
-const maxShellNesting = 16
+const maxShellInput = 64 * 1024
 
-var assignmentRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
+var identRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var heredocDelimRE = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*|'[A-Za-z_][A-Za-z0-9_]*'|"[A-Za-z_][A-Za-z0-9_]*")$`)
 
-var shellKeywords = map[string]bool{
-	"if": true, "then": true, "else": true, "elif": true, "fi": true, "for": true, "while": true,
-	"until": true, "do": true, "done": true, "case": true, "esac": true, "function": true,
-	"select": true, "{": true, "}": true, "[[": true, "]]": true, "coproc": true, "repeat": true,
-}
+// reservedWords start compound commands or modify the next one. Only for is
+// modelled; time is handled by the evaluator.
+var reservedWords = set("if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+	"function", "select", "coproc", "repeat", "foreach", "end", "{", "}", "[[", "]]", "!", "nocorrect", "noglob", "-")
 
-// lexShell returns the commands in s and whether s uses syntax the lexer does
-// not model.
-func lexShell(s string) (*shellScript, bool) {
-	l := &shellLexer{s: s}
+// parseShell returns the commands in s, or an error naming the first thing
+// the lexer does not model.
+func parseShell(s string, hashLiteral bool) (*shellScript, bool, error) {
+	if len(s) > maxShellInput {
+		return nil, false, errors.New("it is longer than 64 KiB")
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 && c != '\n' && c != '\t' || c == 0x7f {
+			return nil, false, errors.New("it contains control characters such as a carriage return")
+		}
+	}
+	l := &shellLexer{s: s, hashLiteral: hashLiteral}
 	script := l.script(0)
-	if l.i < len(l.s) {
-		l.complex = true
+	if l.err == nil && len(l.pending) > 0 {
+		l.fail("a heredoc is not terminated")
 	}
-	return script, l.complex
+	return script, l.comment, l.err
 }
 
-func isBinaryOp(op string) bool {
-	return op == "&&" || op == "||" || op == "|" || op == "|&"
+func (l *shellLexer) fail(reason string) {
+	if l.err == nil {
+		l.err = errors.New(reason)
+	}
+	l.i = len(l.s)
 }
 
-// script reads commands until end (0 for the whole input, ')' for $(...) and
-// <(...), '`' for backquotes).
+func (l *shellLexer) peek(k int) byte {
+	if l.i+k < len(l.s) {
+		return l.s[l.i+k]
+	}
+	return 0
+}
+
+// script reads commands until end: 0 for the whole input, ')' for $(...),
+// 'd' for the body of a for loop, which ends at done.
 func (l *shellLexer) script(end byte) *shellScript {
-	l.depth++
-	defer func() { l.depth-- }()
-	if l.depth > maxShellNesting {
-		l.complex = true
-		l.i = len(l.s)
-		return &shellScript{}
-	}
-	if end == '`' {
-		l.inBackquote++
-		defer func() { l.inBackquote-- }()
-	}
 	sc := &shellScript{}
-	var cur shellCommand
-	parens := 0
+	cur := shellCommand{}
+	started := false // cur has a word or redirection
 	flush := func(op string) {
-		if len(cur.words) == 0 && cur.stdinText == nil {
+		if !started {
 			if op == "\n" {
 				return // a blank line, or a line break after && or |
 			}
-			last := ""
-			if len(sc.commands) > 0 {
-				last = sc.commands[len(sc.commands)-1].op
-			}
-			if op != "" || isBinaryOp(last) {
-				l.complex = true // an operator with no command before it
-			}
+			l.fail("an operator has no command before it")
 			return
-		}
-		for _, w := range cur.words {
-			if assignmentRE.MatchString(w.text) {
-				continue
-			}
-			if !w.quoted && shellKeywords[w.text] {
-				l.complex = true
-			}
-			break
 		}
 		if op == "\n" {
 			op = ";"
@@ -126,93 +152,220 @@ func (l *shellLexer) script(end byte) *shellScript {
 		cur.op = op
 		sc.commands = append(sc.commands, cur)
 		cur = shellCommand{}
+		started = false
 	}
-	for l.i < len(l.s) {
-		c := l.s[l.i]
-		next := byte(0)
-		if l.i+1 < len(l.s) {
-			next = l.s[l.i+1]
-		}
+	for l.err == nil && l.i < len(l.s) {
+		c, next := l.s[l.i], l.peek(1)
 		switch {
-		case end != 0 && c == end && (end != ')' || parens == 0):
-			l.i++
-			flush("")
-			return sc
 		case c == ' ' || c == '\t':
 			l.i++
 		case c == '\\' && next == '\n':
-			l.i += 2
+			l.i += 2 // a line continuation between words
 		case c == '\n':
 			l.i++
 			flush("\n")
 			l.readHeredocs()
-		case c == '#':
-			// Comments are not modeled; skip to the end of the line.
-			l.complex = true
+		case c == '#' && !l.hashLiteral:
+			l.comment = true
 			for l.i < len(l.s) && l.s[l.i] != '\n' {
 				l.i++
 			}
+		case c == ')' && end == ')':
+			for _, h := range l.pending {
+				if h.depth == l.substDepth {
+					l.fail("a heredoc started inside $(...) must end before its )")
+					return sc
+				}
+			}
+			l.i++
+			if started {
+				flush("")
+			} else if len(sc.commands) > 0 && sc.commands[len(sc.commands)-1].op != ";" {
+				l.fail("an operator has no command after it")
+			}
+			return sc
 		case c == ';':
-			if next == ';' || next == '&' {
-				l.complex = true
+			if next == ';' || next == '&' || next == '|' {
+				l.fail("case syntax is not supported")
+				return sc
 			}
 			l.i++
 			flush(";")
 		case c == '&' && next == '&':
 			l.i += 2
 			flush("&&")
-		case c == '&' && next == '>':
-			l.i += 2
-			if l.i < len(l.s) && l.s[l.i] == '>' {
-				l.i++
-			}
-			cur.outputs = append(cur.outputs, l.redirectTarget(&cur))
-		case c == '&':
-			l.i++
-			flush("&")
 		case c == '|' && next == '|':
 			l.i += 2
 			flush("||")
 		case c == '|' && next == '&':
-			l.i += 2
-			flush("|&")
+			l.fail("|& is not supported")
 		case c == '|':
 			l.i++
 			flush("|")
-		case (c == '<' || c == '>') && next == '(':
-			cur.words = append(cur.words, l.word(&cur))
+		case c == '&' && next == '>':
+			l.redirect(&cur, -1)
+			started = true
+		case c == '&':
+			l.fail("background jobs (&) are not supported")
+		case c == '(' || c == ')':
+			l.fail("subshells and parentheses are not supported")
 		case c == '<' || c == '>':
-			l.redirect(&cur)
-		case c == '(':
-			l.complex = true
-			parens++
-			l.i++
-		case c == ')':
-			l.complex = true
-			if parens > 0 {
-				parens--
-			}
-			l.i++
+			l.redirect(&cur, -1)
+			started = true
 		default:
-			start := l.i
-			w := l.word(&cur)
-			if l.i == start {
-				// Never stall on a byte the word reader does not consume.
-				l.complex = true
-				l.i++
+			if !started && end == 'd' && l.atWord("done") {
+				l.i += len("done")
+				return sc
+			}
+			if !started && l.atWord("for") {
+				l.i += len("for")
+				cur.loop = l.forLoop()
+				started = true
+				if l.err == nil && !l.atOperatorOrEnd() {
+					l.fail("a for loop may only be followed by an operator")
+				}
 				continue
 			}
-			if l.i < len(l.s) && (l.s[l.i] == '<' || l.s[l.i] == '>') && !w.quoted && isDigits(w.text) {
-				continue // a file descriptor number such as the 2 in 2>&1
+			w := l.word()
+			if l.err != nil {
+				return sc
+			}
+			if l.i < len(l.s) && (l.s[l.i] == '<' || l.s[l.i] == '>') && isDigits(w.raw) {
+				if len(w.raw) > 1 {
+					l.fail("file descriptors above 9 are read differently by zsh and bash")
+					return sc
+				}
+				l.redirect(&cur, int(w.raw[0]-'0'))
+				started = true
+				continue
+			}
+			if cur.loop != nil {
+				l.fail("a for loop may only be followed by an operator")
+				return sc
+			}
+			if len(cur.words) == 0 {
+				if a, ok := assignmentWord(w); ok {
+					cur.assigns = append(cur.assigns, a)
+					started = true
+					continue
+				}
 			}
 			cur.words = append(cur.words, w)
+			started = true
 		}
 	}
-	if end != 0 {
-		l.complex = true // unterminated substitution
+	if l.err != nil {
+		return sc
 	}
-	flush("")
+	switch end {
+	case ')':
+		l.fail("a $( substitution is not closed")
+	case 'd':
+		l.fail("a for loop has no done")
+	}
+	if started {
+		flush("")
+	} else if n := len(sc.commands); n > 0 && sc.commands[n-1].op != ";" {
+		l.fail("an operator has no command after it")
+	}
 	return sc
+}
+
+// atWord reports whether the input continues with the unquoted word w.
+func (l *shellLexer) atWord(w string) bool {
+	if !strings.HasPrefix(l.s[l.i:], w) {
+		return false
+	}
+	j := l.i + len(w)
+	return j == len(l.s) || strings.IndexByte(" \t\n;&|<>()", l.s[j]) >= 0
+}
+
+func (l *shellLexer) atOperatorOrEnd() bool {
+	for l.i < len(l.s) && (l.s[l.i] == ' ' || l.s[l.i] == '\t') {
+		l.i++
+	}
+	return l.i == len(l.s) || strings.IndexByte("\n;&|)", l.s[l.i]) >= 0
+}
+
+// forLoop reads `NAME in WORDS; do COMMANDS; done` after the for keyword.
+func (l *shellLexer) forLoop() *forLoop {
+	if l.loopDepth > 4 {
+		l.fail("for loops are nested too deeply")
+		return nil
+	}
+	l.skipBlanks()
+	name := l.word()
+	loop := &forLoop{name: name.raw}
+	if l.err != nil || !identRE.MatchString(name.raw) {
+		l.fail("for needs a plain variable name")
+		return loop
+	}
+	l.skipBlanks()
+	if !l.atWord("in") {
+		l.fail("for needs `in` and a word list")
+		return loop
+	}
+	l.i += 2
+	for l.err == nil {
+		l.skipBlanks()
+		if l.i >= len(l.s) {
+			l.fail("a for loop has no do")
+			return loop
+		}
+		if c := l.s[l.i]; c == ';' || c == '\n' {
+			l.i++
+			break
+		}
+		if strings.IndexByte("&|<>()#", l.s[l.i]) >= 0 {
+			l.fail("a for word list may only contain words")
+			return loop
+		}
+		loop.items = append(loop.items, l.word())
+	}
+	for l.i < len(l.s) && strings.IndexByte(" \t\n", l.s[l.i]) >= 0 {
+		if l.s[l.i] == '\n' {
+			l.i++
+			l.readHeredocs()
+			continue
+		}
+		l.i++
+	}
+	if !l.atWord("do") {
+		l.fail("a for loop needs do after its word list")
+		return loop
+	}
+	l.i += 2
+	l.loopDepth++
+	loop.body = l.script('d')
+	l.loopDepth--
+	if l.err == nil && len(loop.body.commands) == 0 {
+		l.fail("a for loop has an empty body")
+	}
+	if n := len(loop.body.commands); l.err == nil && loop.body.commands[n-1].op != ";" {
+		l.fail("done must follow a complete command")
+	}
+	return loop
+}
+
+func assignmentWord(w shellWord) (assignment, bool) {
+	if len(w.parts) == 0 || w.parts[0].kind != partLit || w.parts[0].quoted {
+		return assignment{}, false
+	}
+	first := w.parts[0].text
+	eq := strings.IndexByte(first, '=')
+	if eq <= 0 {
+		return assignment{}, false
+	}
+	name := strings.TrimSuffix(first[:eq], "+")
+	if !identRE.MatchString(name) {
+		return assignment{}, false
+	}
+	value := shellWord{raw: w.raw[strings.IndexByte(w.raw, '=')+1:], glob: w.glob}
+	if rest := first[eq+1:]; rest != "" {
+		value.parts = append(value.parts, wordPart{kind: partLit, text: rest})
+	}
+	value.parts = append(value.parts, w.parts[1:]...)
+	return assignment{name: name, value: value}, true
 }
 
 func isDigits(s string) bool {
@@ -227,216 +380,8 @@ func isDigits(s string) bool {
 	return true
 }
 
-func (l *shellLexer) word(cur *shellCommand) shellWord {
-	w := shellWord{literal: true}
-	var b strings.Builder
-	start := l.i
-	for l.i < len(l.s) {
-		c := l.s[l.i]
-		next := byte(0)
-		if l.i+1 < len(l.s) {
-			next = l.s[l.i+1]
-		}
-		switch {
-		case c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|' || c == '(' || c == ')':
-			return w
-		case c == '`' && l.inBackquote > 0:
-			return w
-		case (c == '<' || c == '>') && next == '(':
-			l.i += 2
-			cur.nested = append(cur.nested, l.script(')'))
-			w.literal, w.dynamic, w.subst = false, true, true
-			w.procSubst = true
-		case c == '<' || c == '>':
-			return w
-		case c == '\'':
-			w.quoted = true
-			closing := strings.IndexByte(l.s[l.i+1:], '\'')
-			if closing < 0 {
-				l.complex = true
-				b.WriteString(l.s[l.i+1:])
-				l.i = len(l.s)
-				w.text = b.String()
-				return w
-			}
-			b.WriteString(l.s[l.i+1 : l.i+1+closing])
-			l.i += closing + 2
-		case c == '"':
-			l.doubleQuote(cur, &w, &b)
-		case c == '\\':
-			if next == '\n' {
-				l.i += 2
-				continue
-			}
-			w.literal, w.dynamic = false, true
-			if l.i+1 < len(l.s) {
-				b.WriteByte(next)
-			}
-			l.i += 2
-		case c == '$' && next == '(':
-			l.i += 2
-			cur.nested = append(cur.nested, l.script(')'))
-			w.literal, w.dynamic, w.subst = false, true, true
-		case c == '$' && next == '\'':
-			// ANSI-C quoting interprets escapes; treat like a variable.
-			w.literal, w.dynamic = false, true
-			l.i++
-		case c == '$':
-			w.literal, w.dynamic = false, true
-			b.WriteByte(c)
-			l.i++
-		case c == '`':
-			l.i++
-			cur.nested = append(cur.nested, l.script('`'))
-			w.literal, w.dynamic, w.subst = false, true, true
-		case c == '*' || c == '?' || c == '[' || c == '{' || c == '}':
-			w.literal, w.dynamic = false, true
-			b.WriteByte(c)
-			l.i++
-		case c == '~' && l.i == start:
-			w.tilde = true
-			w.literal = false // a leading ~ expands predictably, so not dynamic
-			b.WriteByte(c)
-			l.i++
-		default:
-			if c < 0x20 || c == 0x7f {
-				w.literal, w.dynamic = false, true
-			}
-			b.WriteByte(c)
-			l.i++
-		}
-		w.text = b.String()
-	}
-	w.text = b.String()
-	return w
-}
-
-func (l *shellLexer) doubleQuote(cur *shellCommand, w *shellWord, b *strings.Builder) {
-	w.quoted = true
-	l.i++
-	for l.i < len(l.s) {
-		c := l.s[l.i]
-		next := byte(0)
-		if l.i+1 < len(l.s) {
-			next = l.s[l.i+1]
-		}
-		switch {
-		case c == '"':
-			l.i++
-			return
-		case c == '`' && l.inBackquote > 0:
-			l.complex = true // quoting inside backquotes is not modeled
-			return
-		case c == '\\':
-			w.literal, w.dynamic = false, true
-			if l.i+1 < len(l.s) {
-				b.WriteByte(next)
-			}
-			l.i += 2
-		case c == '$' && next == '(':
-			l.i += 2
-			cur.nested = append(cur.nested, l.script(')'))
-			w.literal, w.dynamic, w.subst = false, true, true
-		case c == '$':
-			w.literal, w.dynamic = false, true
-			b.WriteByte(c)
-			l.i++
-		case c == '`':
-			l.i++
-			cur.nested = append(cur.nested, l.script('`'))
-			w.literal, w.dynamic, w.subst = false, true, true
-		default:
-			if c < 0x20 && c != '\n' && c != '\t' || c == 0x7f {
-				w.literal, w.dynamic = false, true
-			}
-			b.WriteByte(c)
-			l.i++
-		}
-	}
-	l.complex = true // unterminated
-}
-
 func (l *shellLexer) skipBlanks() {
 	for l.i < len(l.s) && (l.s[l.i] == ' ' || l.s[l.i] == '\t') {
 		l.i++
 	}
-}
-
-// redirect reads a redirection operator at l.i and its target.
-func (l *shellLexer) redirect(cur *shellCommand) {
-	rest := l.s[l.i:]
-	switch {
-	case strings.HasPrefix(rest, "<<<"):
-		l.i += 3
-		target := l.redirectTarget(cur)
-		text := target.text
-		cur.stdinText = &text
-	case strings.HasPrefix(rest, "<<"):
-		l.i += 2
-		strip := false
-		if l.i < len(l.s) && l.s[l.i] == '-' {
-			strip = true
-			l.i++
-		}
-		target := l.redirectTarget(cur)
-		body := new(string)
-		cur.stdinText = body
-		l.pending = append(l.pending, heredoc{delim: target.text, stripTabs: strip, quoted: target.quoted || !target.literal, body: body})
-	default:
-		// < > >> >| <> <& >&
-		output := l.s[l.i] == '>'
-		l.i++
-		if l.i < len(l.s) && strings.IndexByte("<>|&", l.s[l.i]) >= 0 {
-			output = output || l.s[l.i] == '>' // <>
-			if l.s[l.i] == '&' && l.s[l.i-1] == '<' {
-				output = false // <& duplicates an input
-			}
-			l.i++
-		}
-		target := l.redirectTarget(cur)
-		if output {
-			cur.outputs = append(cur.outputs, target)
-		}
-	}
-}
-
-func (l *shellLexer) redirectTarget(cur *shellCommand) shellWord {
-	l.skipBlanks()
-	start := l.i
-	w := l.word(cur)
-	if l.i == start {
-		l.complex = true // a redirection with no target
-	}
-	return w
-}
-
-// readHeredocs consumes the bodies of heredocs started on the line just read.
-func (l *shellLexer) readHeredocs() {
-	for _, h := range l.pending {
-		var body strings.Builder
-		for l.i < len(l.s) {
-			lineEnd := strings.IndexByte(l.s[l.i:], '\n')
-			line := l.s[l.i:]
-			if lineEnd >= 0 {
-				line = l.s[l.i : l.i+lineEnd]
-				l.i += lineEnd + 1
-			} else {
-				l.i = len(l.s)
-			}
-			check := line
-			if h.stripTabs {
-				check = strings.TrimLeft(line, "\t")
-			}
-			if check == h.delim {
-				break
-			}
-			body.WriteString(line)
-			body.WriteByte('\n')
-		}
-		*h.body = body.String()
-		if !h.quoted && (strings.Contains(*h.body, "$(") || strings.Contains(*h.body, "`")) {
-			l.complex = true // an unquoted heredoc runs its substitutions
-		}
-	}
-	l.pending = nil
 }

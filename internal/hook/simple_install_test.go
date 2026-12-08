@@ -1,13 +1,11 @@
 package hook
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
-	"github.com/clidey/deptrust/internal/app"
+	"github.com/clidey/deptrust/internal/risk"
 )
 
 func TestSimpleInstallLiteralRequests(t *testing.T) {
@@ -61,6 +59,12 @@ func TestSimpleInstallLiteralRequests(t *testing.T) {
 		{"go install golang.org/x/tools/gopls@v0.16.0", []packageRequest{{"go", "golang.org/x/tools/gopls", "v0.16.0"}}},
 		{"go install ./cmd/deptrust", nil},
 		{"echo $(pnpm add left-pad@1.3.0)", []packageRequest{{"npm", "left-pad", "1.3.0"}}},
+		{`pnpm add "lodash" 'axios'`, []packageRequest{{"npm", "lodash", "latest"}, {"npm", "axios", "latest"}}},
+		{`pnpm add lo\dash`, []packageRequest{{"npm", "lodash", "latest"}}},
+		{"npm install --save-dev lodash", []packageRequest{{"npm", "lodash", "latest"}}},
+		{"cargo add serde --features derive", []packageRequest{{"cargo", "serde", "latest"}}},
+		{"env npm install lodash", []packageRequest{{"npm", "lodash", "latest"}}},
+		{"npx -y pnpm add lodash@4.17.21", []packageRequest{{"npm", "pnpm", "latest"}, {"npm", "lodash", "4.17.21"}}},
 		{"bash -c 'pnpm add lodash@4.17.15'", []packageRequest{{"npm", "lodash", "4.17.15"}}},
 		{"sh <<'EOF'\npnpm add lodash@4.17.15\nEOF", []packageRequest{{"npm", "lodash", "4.17.15"}}},
 		{"time pnpm add lodash@4.17.21", []packageRequest{{"npm", "lodash", "4.17.21"}}},
@@ -81,16 +85,16 @@ func TestSimpleInstallRetriesBeforeCheckingPackages(t *testing.T) {
 		"pnpm add lodash\r\n", "pnpm add lodash\x00", "pnpm add lodash # comment",
 		"pnpm add $PACKAGE", "pnpm add ${PACKAGE}", "pnpm add $(echo lodash)",
 		"pnpm add `echo lodash`", "pnpm add %PACKAGE%", "pnpm add !PACKAGE!",
-		`pnpm add "lodash"`, "pnpm add 'lodash'", `pnpm add "unterminated`,
-		"pnpm add lo^dash", `pnpm add lo\dash`, "pnpm add lodash@^4", "pnpm add lodash@*",
+		`pnpm add "unterminated`,
+		"pnpm add lo^dash", "pnpm add lodash@^4", "pnpm add lodash@*",
 		"pnpm add ./local", "npm install /tmp/local", "npm install https://example.com/pkg.tgz",
 		"npm install alias@npm:lodash@4.17.21", "npm install lodash@", "pip install requests==",
 		"composer require vendor/pkg:", "mvn dependency:get -Dartifact=org.example:lib:",
-		"npm install --save-dev lodash", "npm install --registry=https://private.invalid lodash",
-		"cargo add serde --features derive", "pip install -r requirements.txt",
+		"npm install --registry=https://private.invalid lodash",
+		"pip install -r requirements.txt",
 		"gem install rack puma", "bundle add rack --version", "dotnet add package Example --version",
 		"mvn -Pprivate dependency:get -Dartifact=company:secret:1.0.0",
-		"env npm install lodash", "npm.cmd install lodash",
+		"env CI=1 npm install lodash", "npm.cmd install lodash",
 		"powershell -Command pnpm add lodash", "cmd /c npm install lodash",
 		"pnpm add " + strings.Repeat("a", 65536),
 	} {
@@ -99,22 +103,13 @@ func TestSimpleInstallRetriesBeforeCheckingPackages(t *testing.T) {
 			if err == nil || len(got) != 0 {
 				t.Fatalf("got %#v, %v; want retry without partial requests", got, err)
 			}
-			input, err := json.Marshal(map[string]any{"tool_input": map[string]string{"command": command}})
+			input, err := json.Marshal(map[string]any{"tool_name": "Bash", "tool_input": map[string]string{"command": command}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			var out bytes.Buffer
-			// A zero App must never be called: rejection happens before lookups.
-			if err := RunShell(context.Background(), app.App{}, bytes.NewReader(input), &out); err != nil {
-				t.Fatal(err)
-			}
-			var response claudeHookOutput
-			if err := json.Unmarshal(out.Bytes(), &response); err != nil {
-				t.Fatal(err)
-			}
-			decision := response.HookSpecificOutput
-			if decision.PermissionDecision != "deny" || !strings.Contains(decision.PermissionDecisionReason, "Retry") {
-				t.Fatal(out.String())
+			allow := &fakeChecker{recommendation: risk.RecommendationAllow}
+			if decision := decide(t, allow, input); decision.PermissionDecision != "deny" || len(allow.seen) != 0 {
+				t.Fatalf("%#v, lookups %v", decision, allow.seen)
 			}
 		})
 	}
