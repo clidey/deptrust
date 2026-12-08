@@ -74,6 +74,12 @@ func (e *evaluator) git(args []shellWord, ctx evalCtx) {
 		}
 		values[k] = t
 	}
+	if sub == "grep" {
+		if option := gitGrepOptions.unknownOption(values); option != "" {
+			e.refuse(notUnderstood("git grep " + option + " is not an option the hook allows; it may run a program"))
+			return
+		}
+	}
 	if longOptionIn(values, gitExecOptions...) {
 		e.refuse(runnerReason("git " + sub))
 		return

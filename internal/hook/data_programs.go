@@ -39,18 +39,16 @@ func (e *evaluator) program(name string, args []shellWord, ctx evalCtx) bool {
 			return values, ok
 		}
 		switch name {
-		case "rg":
-			values, ok := literal()
-			if ok && (longOptionIn(values, "--pre", "--pre-glob") || hasShortOption(values, "")) {
-				e.refuse(runnerReason("rg"))
+		case "rg", "sort":
+			spec := map[string]optionSpec{"rg": rgOptions, "sort": sortOptions}[name]
+			if values, ok := literal(); ok {
+				if option := spec.unknownOption(values); option != "" {
+					e.refuse(notUnderstood(name + " " + option + " is not an option the hook allows; it may run a program or write a file"))
+				}
 			}
 		case "sed":
 			if values, ok := literal(); ok {
 				e.sed(values, ctx.dir)
-			}
-		case "sort":
-			if values, ok := literal(); ok && (hasShortOption(values, "o") || longOptionIn(values, "--output", "--compress-program")) {
-				e.refuse(runnerReason("sort"))
 			}
 		case "uniq", "xxd", "tree", "file", "date", "hostname":
 			values, ok := literal()
@@ -176,13 +174,8 @@ func longOptionIn(values []string, options ...string) bool {
 	return false
 }
 
-// hasShortOption reports a short-option cluster containing one of letters;
-// with "" it reports any short option that is not a plain flag cluster the
-// caller allows.
+// hasShortOption reports a short-option cluster containing one of letters.
 func hasShortOption(values []string, letters string) bool {
-	if letters == "" {
-		return false
-	}
 	for _, v := range values {
 		if v == "--" {
 			return false

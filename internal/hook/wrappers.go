@@ -209,10 +209,16 @@ func (e *evaluator) find(args []shellWord, ctx evalCtx) {
 			}
 			continue
 		}
-		switch t {
-		case "-fprint", "-fprint0", "-fprintf", "-fls":
-			e.refuse(plantReason)
+		previous := ""
+		if i > 0 {
+			previous, _ = args[i-1].literal()
+		}
+		if (strings.HasPrefix(t, "-") || oneOf(t, "!", "(", ")", ",")) && !findPrimaries[t] && !findValuePrimaries[previous] && previous != "-printf" {
+			// -fprint, -fls and other primaries write files or run programs.
+			e.refuse(notUnderstood("find " + t + " is not a primary the hook allows"))
 			return
+		}
+		switch t {
 		case "-exec", "-execdir", "-ok", "-okdir":
 			end := i + 1
 			for end < len(args) && !oneOf(args[end].raw, ";", `\;`, "';'", `";"`, "+") {

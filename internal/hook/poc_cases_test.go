@@ -385,6 +385,22 @@ var auditCases = []struct {
 	{inWeb, `go build -toolexec=./x ./...`, ""},
 	{inWeb, `go test -unknownflag x ./...`, ""},
 	{inWeb, `go build --exec=./x ./...`, ""},
+	// Commit review: option denylists replaced with allowlists.
+	{inWeb, `rg --hostname-bin=./x foo`, ""},
+	{inWeb, `rg --pre=./x foo`, ""},
+	{inWeb, `rg --pre ./x foo`, ""},
+	{inWeb, `rg --pre-glob '*' --pre ./x foo`, ""},
+	{inWeb, `RIPGREP_CONFIG_PATH=a.txt rg foo`, ""},
+	{inWeb, `rg --unknown-option foo`, ""},
+	{inWeb, `sort -o Makefile notes.txt`, ""},
+	{inWeb, `sort --compress-program=./x notes.txt`, ""},
+	{inWeb, `sort --outp=Makefile notes.txt`, ""},
+	{inWeb, `find . -fprint Makefile`, ""},
+	{inWeb, `find . -fls .git/hooks/pre-commit`, ""},
+	{inWeb, `find . -newunknown x`, ""},
+	{inWeb, `git grep --textconv foo`, ""},
+	{inWeb, `git grep --open-files-in-pager=./x foo`, ""},
+	{inWeb, `git grep -O./x foo`, ""},
 }
 
 // wronglyRefused are ordinary commands earlier versions refused; each must be
@@ -445,5 +461,11 @@ var wronglyRefused = []struct {
 	{inWeb, `go vet ./...`},
 	{inWeb, `go clean -testcache`},
 	{inWeb, `go test ./... -args -verbose`},
+	{inWeb, `rg -n 'pnpm add' .`},
+	{inWeb, `rg -n --hidden -g '*.go' -t go 'pnpm add' .`},
+	{inWeb, `sort -u -k 2 -t , notes.txt`},
+	{inWeb, `find . -name '*.txt' -not -path './node_modules/*' -print`},
+	{inWeb, `find . -type f \( -name a -o -name b \) -print0`},
+	{inWeb, `git grep -n -e 'pnpm add' -- '*.md'`},
 	{inWeb, `cat <<'EOF'` + "\npnpm add lodash@4.17.20 is in the notes\nEOF"},
 }
