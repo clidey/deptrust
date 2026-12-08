@@ -55,6 +55,10 @@ func (l *shellLexer) word() (w shellWord) {
 			l.dollar(&w, false)
 		case c == '#' && l.i == start && !l.hashLiteral:
 			return w // a comment; the caller skips it
+		case c == '{' && next == '}' && l.i == start && l.wordEndsAt(l.i+2):
+			// A bare {} is literal in zsh and bash: no expansion.
+			w.add(partLit, "{}", false)
+			l.i += 2
 		case strings.IndexByte("*?[]{}", c) >= 0:
 			// [ and ] alone are the test command and its last argument.
 			testBracket := (c == '[' || c == ']') && l.i == start && l.wordEndsAt(l.i+1)

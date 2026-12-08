@@ -225,26 +225,31 @@ func (e *evaluator) find(args []shellWord, ctx evalCtx) {
 				return
 			}
 		case oneOf(t, "-exec", "-execdir", "-ok", "-okdir"):
+			// The command ends at ; or at + right after {}, judged by the
+			// values the shell passes, so every word must be literal.
 			end := -1
+			var words []shellWord
+			previous := ""
 			for j := i + 1; j < len(args); j++ {
-				v, _ := args[j].literal()
-				// {} is read as a brace word, so compare what was written.
-				previous := args[j-1].raw
-				if v == ";" || v == "+" && oneOf(previous, "{}", "'{}'", `"{}"`) && j > i+1 {
+				v, ok := args[j].literal()
+				if !ok {
+					e.refuse(computedReason)
+					return
+				}
+				if v == ";" || v == "+" && previous == "{}" && len(words) > 1 {
 					end = j
 					break
 				}
-			}
-			if end <= i+1 {
-				e.refuse(runnerReason("find " + t))
-				return
-			}
-			var words []shellWord
-			for _, w := range args[i+1 : end] {
-				if strings.Contains(w.raw, "{}") {
+				w := args[j]
+				if strings.Contains(v, "{}") {
 					w = computedWord()
 				}
 				words = append(words, w)
+				previous = v
+			}
+			if end < 0 || len(words) == 0 {
+				e.refuse(runnerReason("find " + t))
+				return
 			}
 			dir := ctx.dir
 			if oneOf(t, "-execdir", "-okdir") {
