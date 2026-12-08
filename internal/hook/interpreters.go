@@ -34,9 +34,32 @@ func (e *evaluator) interpreter(name string, args []shellWord, ctx evalCtx) {
 		e.python(name, args, ctx)
 	case oneOf(name, "awk", "gawk", "mawk", "nawk"):
 		e.awk(name, args)
+	case oneOf(name, "node", "nodejs"):
+		e.nodeFile(name, args, ctx)
 	default:
 		e.refuse(runnerReason(name))
 	}
+}
+
+// nodeFile allows node to run a script file git tracks unchanged, with only
+// flags that do not load other code.
+func (e *evaluator) nodeFile(name string, args []shellWord, ctx evalCtx) {
+	i := 0
+	for i < len(args) {
+		t, ok := args[i].literal()
+		if !ok || !oneOf(t, "--no-warnings", "--enable-source-maps", "--trace-warnings", "--trace-uncaught", "--no-deprecation") {
+			break
+		}
+		i++
+	}
+	if i < len(args) {
+		if p, ok := args[i].path(); ok && !strings.HasPrefix(p, "-") {
+			if full := absDir(p, ctx.dir); full.known && e.trust(full.path) {
+				return
+			}
+		}
+	}
+	e.refuse(runnerReason(name + " (only a script file git tracks unchanged can run)"))
 }
 
 var pythonFlagsRE = regexp.MustCompile(`^-[IEsSBuqPOb]+$`)
@@ -98,6 +121,11 @@ func (e *evaluator) python(name string, args []shellWord, ctx evalCtx) {
 	case strings.HasPrefix(t, "-"):
 		e.refuse(notUnderstood("the " + name + " option " + t + " is not one the hook follows"))
 	default:
+		if p, ok := first.path(); ok {
+			if full := absDir(p, ctx.dir); full.known && e.trust(full.path) {
+				return
+			}
+		}
 		content, full, ok := e.readScript(first, ctx.dir, name)
 		if ok {
 			e.inspectPython(content, dirState{path: filepath.Dir(full), known: true}, name)

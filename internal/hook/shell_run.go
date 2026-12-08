@@ -148,6 +148,11 @@ func (e *evaluator) readScript(w shellWord, dir dirState, runner string) (string
 // runFile follows a shell script file: the hook reads it and checks it with
 // the same rules.
 func (e *evaluator) runFile(w shellWord, ctx evalCtx, runner string) {
+	if p, ok := w.path(); ok && p != "" {
+		if full := absDir(p, ctx.dir); full.known && e.trust(full.path) {
+			return
+		}
+	}
 	content, _, ok := e.readScript(w, ctx.dir, runner)
 	if !ok {
 		return
@@ -333,6 +338,9 @@ func (e *evaluator) execPath(path string, args []shellWord, ctx evalCtx) {
 		// refuses shell writes into them, so their programs are treated like
 		// programs found on PATH.
 		e.simple(nil, append([]shellWord{plainWord(name)}, args...), ctx)
+		return
+	}
+	if e.trust(full.path) {
 		return
 	}
 	data, err := os.ReadFile(full.path)

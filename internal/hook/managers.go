@@ -413,6 +413,10 @@ func (m *managerArgs) yarnVersion(rest []string) {
 
 // runScript allows a package.json script only for build and test names.
 func (m *managerArgs) runScript(script string) {
+	if m.e.trustedScript(m.dir, script) {
+		m.e.trustRuns++
+		return // package.json is tracked unchanged by git
+	}
 	if !buildTarget(script) {
 		m.refuseWhy(notUnderstood(m.name + " runs the package.json script " + script + ", which may install packages; only build, test, lint, check, fmt and similar scripts are allowed"))
 		return

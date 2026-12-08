@@ -151,6 +151,7 @@ func (e *evaluator) writePath(p string, dir dirState) string {
 			return ""
 		}
 	}
+	e.mutated = true
 	if e.written == nil {
 		e.written = map[string]bool{}
 	}

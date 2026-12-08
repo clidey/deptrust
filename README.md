@@ -459,7 +459,14 @@ into the command they run; `sudo`, `ssh`, `docker` and other runners are
 refused. Inline interpreter code is refused, except Python that imports only
 modules that cannot run processes or write files and no local file shadows.
 Any other program is allowed only with literal arguments that do not mention an
-install. Environment assignments must be literal and may not set variables
+install. A script git tracks unchanged (the working copy, the index and `HEAD`
+agree, it is not a symbolic link, and its repository's `.git` is a directory)
+runs without inspection when given by path (`python3 scripts/x.py`,
+`sh scripts/x.sh`, `node scripts/x.mjs`, `./scripts/x`), and so does any
+`make` target of a tracked, unchanged makefile (and the makefiles it includes)
+and any `npm`/`pnpm`/`yarn run` script of a tracked, unchanged `package.json`.
+This holds only when nothing else in the same command may change files;
+anything new, modified or untracked keeps the strict rules. Environment assignments must be literal and may not set variables
 that make programs load or run code or change package sources (`BASH_ENV`,
 `LD_*`, `DYLD_*`, `GIT_*`, `PATH`, `EDITOR`, `NODE_OPTIONS`, `npm_config_*`,
 `PIP_*`, `GOFLAGS`, ...), and no environment prefix is allowed on a package

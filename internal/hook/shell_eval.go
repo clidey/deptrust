@@ -56,6 +56,11 @@ type evaluator struct {
 	written   map[string]bool // files this command writes
 	wroteCode bool            // it writes a file that is not plain data
 	assigned  map[string]bool // variables this command sets
+	// Scripts run unread because git tracks them unchanged, and whether
+	// anything in the command may change files.
+	trustCache map[string]bool
+	trustRuns  int
+	mutated    bool
 }
 
 func (e *evaluator) assign(name string) {
@@ -93,6 +98,9 @@ func ParseInstallCommand(command string) ([]packageRequest, error) {
 func parseShellCommand(command, cwd string) ([]hookRequest, error) {
 	e := &evaluator{}
 	e.runText(command, evalCtx{dir: dirState{path: cwd, known: true}})
+	if e.err == nil && e.trustRuns > 0 && e.mutated {
+		e.refuse(trustedMutationReason)
+	}
 	if e.err != nil {
 		return nil, e.err
 	}
@@ -209,7 +217,10 @@ func (e *evaluator) command(c shellCommand, ctx evalCtx) dirState {
 		e.assignments(c.assigns)
 		return ctx.dir
 	}
-	return e.simple(c.assigns, c.words, evalCtx{dir: ctx.dir, stdin: stdin})
+	trustedBefore := e.trustRuns
+	next := e.simple(c.assigns, c.words, evalCtx{dir: ctx.dir, stdin: stdin})
+	e.noteMutation(c, trustedBefore)
+	return next
 }
 
 func allWords(c shellCommand) []shellWord {

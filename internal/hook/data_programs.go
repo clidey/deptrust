@@ -216,22 +216,42 @@ func (e *evaluator) makeTarget(name string, args []shellWord, ctx evalCtx) {
 		e.refuse(plantReason)
 		return
 	}
-	targets := 0
+	var targets []string
 	for i := 0; i < len(values); i++ {
 		v := values[i]
 		switch {
 		case oneOf(v, "-k", "-s", "--silent", "-n", "--dry-run", "--keep-going") || strings.HasPrefix(v, "-j") && isDigits(strings.TrimPrefix(v, "-j")):
 		case v == "-j" && i+1 < len(values) && isDigits(values[i+1]):
 			i++
-		case buildTarget(v):
-			targets++
+		case strings.HasPrefix(v, "-") || strings.Contains(v, "="):
+			// -f, -C, -e, variable overrides (CC=...) change what runs.
+			e.refuse(notUnderstood(name + " " + v + " is not an option the hook allows"))
+			return
 		default:
-			e.refuse(notUnderstood(name + " " + v + " is not a build or test target the hook allows; targets other than build, test, lint, check, fmt and similar may install packages"))
+			targets = append(targets, v)
+		}
+	}
+	// Any target of a makefile git tracks unchanged may run; otherwise only
+	// build and test targets, which are not expected to install packages.
+	if name == "make" || name == "gmake" {
+		trusted := true
+		for _, target := range append([]string{""}, targets...) {
+			trusted = trusted && e.trustedMakefile(ctx.dir, target)
+		}
+		if trusted {
+			e.trustRuns++
 			return
 		}
 	}
-	if targets == 0 {
-		e.refuse(notUnderstood(name + " without a target runs the default target, which may install packages; name a build or test target"))
+	if len(targets) == 0 {
+		e.refuse(notUnderstood(name + " without a target runs the default target, which may install packages; name a build or test target, or commit the makefile"))
+		return
+	}
+	for _, v := range targets {
+		if !buildTarget(v) {
+			e.refuse(notUnderstood(name + " " + v + " is not a build or test target, and the makefile is not tracked unchanged by git; targets other than build, test, lint, check, fmt and similar may install packages"))
+			return
+		}
 	}
 }
 
