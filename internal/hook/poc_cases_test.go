@@ -376,6 +376,15 @@ var auditCases = []struct {
 	{inWeb, "echo \"$(cat <<EOF)\"\npnpm add lodash@4.17.15\nEOF", ""},
 	{inWeb, `pnpm store add lodash@4.17.15`, ""},
 	{inWeb, `npm version patch`, ""},
+	// Commit review of the fail-closed hook: go flags that run programs.
+	{inWeb, `go vet -vettool=./x ./...`, ""},
+	{inWeb, `go vet -vettool ./x ./...`, ""},
+	{inWeb, `go test -vettool ./x ./...`, ""},
+	{inWeb, `go test --vettool=./x ./...`, ""},
+	{inWeb, `go build --toolexec=./x ./...`, ""},
+	{inWeb, `go build -toolexec=./x ./...`, ""},
+	{inWeb, `go test -unknownflag x ./...`, ""},
+	{inWeb, `go build --exec=./x ./...`, ""},
 }
 
 // wronglyRefused are ordinary commands earlier versions refused; each must be
@@ -432,5 +441,9 @@ var wronglyRefused = []struct {
 	{inWeb, `curl -s "$URL" | jq .`},
 	{inWeb, `wget -qO- https://example.com/x.json`},
 	{inWeb, `go test -run TestX -count=1 ./...`},
+	{inWeb, `go test -race -v -coverprofile=cover.out ./...`},
+	{inWeb, `go vet ./...`},
+	{inWeb, `go clean -testcache`},
+	{inWeb, `go test ./... -args -verbose`},
 	{inWeb, `cat <<'EOF'` + "\npnpm add lodash@4.17.20 is in the notes\nEOF"},
 }

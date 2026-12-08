@@ -9,7 +9,7 @@ var goBuildVerbs = set("build", "test", "vet", "run", "install", "list", "fmt", 
 
 // Go build flags that run programs or replace sources, and flags that write
 // files.
-var goExecFlags = set("-toolexec", "-exec", "-modfile", "-overlay", "-mod", "-pkgdir", "-buildvcs", "-insecure")
+var goExecFlags = set("-toolexec", "-exec", "-vettool", "-modfile", "-overlay", "-mod", "-pkgdir", "-buildvcs", "-insecure")
 
 // Go build and test flags that take a value, and boolean flags.
 var goValueFlags = set("-tags", "-p", "-gcflags", "-ldflags", "-asmflags", "-covermode", "-coverpkg", "-pgo", "-compiler",
@@ -18,8 +18,8 @@ var goValueFlags = set("-tags", "-p", "-gcflags", "-ldflags", "-asmflags", "-cov
 	"-test.timeout", "-f")
 var goBoolFlags = set("-a", "-n", "-x", "-v", "-race", "-msan", "-asan", "-cover", "-trimpath", "-work", "-short",
 	"-failfast", "-json", "-benchmem", "-buildvcs", "-linkshared", "-modcacherw", "-i", "-e", "-m", "-u", "-deps",
-	"-find", "-test", "-export", "-compiled")
-var goOutputFlags = set("-o", "-coverprofile", "-cpuprofile", "-memprofile", "-blockprofile", "-mutexprofile", "-trace", "-outputdir", "-fuzzcache")
+	"-find", "-test", "-export", "-compiled", "-cache", "-modcache", "-testcache", "-fuzzcache", "-fullpath", "-r", "-reuse")
+var goOutputFlags = set("-o", "-coverprofile", "-cpuprofile", "-memprofile", "-blockprofile", "-mutexprofile", "-trace", "-outputdir")
 
 // buildTool handles go builds, tests and runs, whose -ldflags may embed a
 // version computed by git describe or date. It returns false for other go
@@ -57,6 +57,9 @@ func (m *managerArgs) buildTool(args []shellWord) bool {
 		}
 		if verb == "run" && packageSeen {
 			continue // the program's own arguments
+		}
+		if t == "-args" && verb == "test" {
+			break // the rest go to the test binary
 		}
 		flag, value, hasValue := strings.Cut(t, "=")
 		flag = "-" + strings.TrimLeft(flag, "-")
@@ -102,9 +105,9 @@ func (m *managerArgs) buildTool(args []shellWord) bool {
 				m.refuse()
 				return true
 			}
-		case strings.HasPrefix(t, "-") && !goBoolFlags[flag] && oneOf(verb, "run", "install"):
-			// An unknown flag may take the next word as its value and hide a
-			// module@version from the parser.
+		case strings.HasPrefix(t, "-") && !goBoolFlags[flag]:
+			// Fail closed: an unknown flag may run a program (-vettool) or take
+			// the next word as its value and hide a module@version.
 			m.refuseWhy(notUnderstood("go " + verb + " " + flag + " is not a flag the hook follows"))
 			return true
 		case !strings.HasPrefix(t, "-"):
