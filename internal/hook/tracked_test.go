@@ -134,6 +134,13 @@ func TestUntrackedOrChangedScriptsAreInspected(t *testing.T) {
 		`cd scripts && python3 tool.py`,
 		`alias python3=sh; python3 scripts/tool.py`,
 		`unset HOME; python3 scripts/tool.py`,
+		`git log -1 --output=scripts/tool.py; python3 scripts/tool.py`,
+		`git log -1 --format=x -o scripts/tool.py; python3 scripts/tool.py`,
+		`git format-patch -o out HEAD~1; python3 scripts/tool.py`,
+		`uniq notes.txt scripts/tool.py; python3 scripts/tool.py`,
+		`xxd -r notes.txt scripts/tool.py; python3 scripts/tool.py`,
+		`date -s 0101; python3 scripts/tool.py`,
+		`rg --pre ./x foo; python3 scripts/tool.py`,
 	} {
 		t.Run(command, func(t *testing.T) {
 			allow := &fakeChecker{recommendation: risk.RecommendationAllow}

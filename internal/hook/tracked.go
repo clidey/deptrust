@@ -189,9 +189,13 @@ func (e *evaluator) noteMutation(c shellCommand, trustedBefore int) {
 	if name == "git" {
 		sub := ""
 		for _, w := range c.words[1:] {
-			if t, _ := w.literal(); !strings.HasPrefix(t, "-") {
+			t, ok := w.literal()
+			if !ok || strings.HasPrefix(t, "--o") || strings.HasPrefix(t, "-o") {
+				e.mutated = true // --output and -o write files (also recorded as writes)
+				return
+			}
+			if sub == "" && !strings.HasPrefix(t, "-") {
 				sub = t
-				break
 			}
 		}
 		if !nonMutatingGit[sub] {
