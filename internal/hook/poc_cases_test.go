@@ -401,6 +401,19 @@ var auditCases = []struct {
 	{inWeb, `git grep --textconv foo`, ""},
 	{inWeb, `git grep --open-files-in-pager=./x foo`, ""},
 	{inWeb, `git grep -O./x foo`, ""},
+	// Commit review: find decided from the previous word.
+	{inWeb, `find . -name -name -fprint .git/hooks/pre-commit`, ""},
+	{inWeb, `find . -name -name -exec sh a.txt \;`, "npm lodash 4.17.20"},
+	{inWeb, `find . -name -name -fls Makefile`, ""},
+	{inWeb, `find . -name -name -fprintf Makefile x`, ""},
+	{inWeb, `find . -name *.txt -fprint Makefile`, ""},
+	{inWeb, `find . -exec env {} + -exec pnpm add lodash@4.17.15 \;`, ""},
+	{inWeb, `git commit -m -m "$X"`, ""},
+	{inWeb, `git fetch -m -u 'sh a.txt' origin`, ""},
+	{inWeb, `git log -m -O./x`, ""},
+	{inWeb, `git fetch -F -u 'sh a.txt' origin`, ""},
+	{inWeb, `gh pr create --body --body "$X"`, ""},
+	{inWeb, `go build -tags -ldflags "$(git describe)" ./...`, ""},
 }
 
 // wronglyRefused are ordinary commands earlier versions refused; each must be
@@ -467,5 +480,6 @@ var wronglyRefused = []struct {
 	{inWeb, `find . -name '*.txt' -not -path './node_modules/*' -print`},
 	{inWeb, `find . -type f \( -name a -o -name b \) -print0`},
 	{inWeb, `git grep -n -e 'pnpm add' -- '*.md'`},
+	{inWeb, `git commit -m '-x: fix the flag' -m 'Run pnpm add lodash'`},
 	{inWeb, `cat <<'EOF'` + "\npnpm add lodash@4.17.20 is in the notes\nEOF"},
 }

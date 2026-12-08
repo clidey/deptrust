@@ -46,7 +46,7 @@ func (m *managerArgs) buildTool(args []shellWord) bool {
 		w := rest[k]
 		t, literal := w.literal()
 		if !literal {
-			ldflags := k > 0 && oneOf(rest[k-1].raw, "-ldflags", "--ldflags") || strings.HasPrefix(w.raw, "-ldflags=") || strings.HasPrefix(w.raw, "--ldflags=")
+			ldflags := strings.HasPrefix(w.raw, "-ldflags=") || strings.HasPrefix(w.raw, "--ldflags=")
 			if !ldflags || !safeVersionSubstitutions(w) || strings.Contains(w.text(), "extld") {
 				if verb != "run" || !packageSeen {
 					m.refuse()

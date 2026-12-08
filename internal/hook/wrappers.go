@@ -187,44 +187,55 @@ command:
 	e.wrapped("xargs", nil, words, evalCtx{dir: ctx.dir, stdin: stdinSource{kind: stdinNull}})
 }
 
+// Find primaries that take one value. Those that write it (-fprint, -fls,
+// -fprintf) are refused.
 var findValuePrimaries = set("-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex",
-	"-lname", "-ilname", "-newer", "-user", "-group", "-type", "-size", "-mtime", "-mmin", "-atime", "-amin", "-ctime",
-	"-cmin", "-perm", "-maxdepth", "-mindepth", "-samefile")
+	"-regextype", "-lname", "-ilname", "-newer", "-anewer", "-cnewer", "-user", "-group", "-uid", "-gid", "-type",
+	"-xtype", "-size", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-perm", "-maxdepth", "-mindepth",
+	"-samefile", "-links", "-inum", "-fstype", "-context", "-used", "-flags", "-printf", "-Btime", "-Bmin", "-Bnewer")
 
-// find refuses actions that write files and follows -exec, -execdir, -ok and
-// -okdir into the command they run, with {} as an unknown argument.
+var findWritePrimaries = set("-fprint", "-fprint0", "-fprintf", "-fls")
+
+// find walks the expression from left to right: a primary that takes a value
+// consumes the next word, -exec, -execdir, -ok and -okdir consume the command
+// up to ; or {} +, which is followed with {} as an unknown argument, and any
+// primary not listed is refused.
 func (e *evaluator) find(args []shellWord, ctx evalCtx) {
 	for i := 0; i < len(args); i++ {
 		t, ok := args[i].literal()
 		if !ok {
-			// A computed word could be an action such as -exec; it may only be
-			// the value of a primary that takes a name or pattern.
-			previous := ""
-			if i > 0 {
-				previous, _ = args[i-1].literal()
+			// A computed word outside a value could be a primary such as -exec.
+			e.refuse(computedReason)
+			return
+		}
+		switch {
+		case findWritePrimaries[t]:
+			e.refuse(plantReason)
+			return
+		case findValuePrimaries[t] || strings.HasPrefix(t, "-newer"):
+			if i+1 >= len(args) {
+				e.refuse(notUnderstood("find " + t + " needs a value"))
+				return
 			}
-			if args[i].hasSubst() || args[i].glob || !findValuePrimaries[previous] {
+			i++
+			// A glob would expand into more words, which find reads as
+			// primaries; a substitution's output is unknown.
+			if value := args[i]; value.glob || value.hasSubst() {
 				e.refuse(computedReason)
 				return
 			}
-			continue
-		}
-		previous := ""
-		if i > 0 {
-			previous, _ = args[i-1].literal()
-		}
-		if (strings.HasPrefix(t, "-") || oneOf(t, "!", "(", ")", ",")) && !findPrimaries[t] && !findValuePrimaries[previous] && previous != "-printf" {
-			// -fprint, -fls and other primaries write files or run programs.
-			e.refuse(notUnderstood("find " + t + " is not a primary the hook allows"))
-			return
-		}
-		switch t {
-		case "-exec", "-execdir", "-ok", "-okdir":
-			end := i + 1
-			for end < len(args) && !oneOf(args[end].raw, ";", `\;`, "';'", `";"`, "+") {
-				end++
+		case oneOf(t, "-exec", "-execdir", "-ok", "-okdir"):
+			end := -1
+			for j := i + 1; j < len(args); j++ {
+				v, _ := args[j].literal()
+				// {} is read as a brace word, so compare what was written.
+				previous := args[j-1].raw
+				if v == ";" || v == "+" && oneOf(previous, "{}", "'{}'", `"{}"`) && j > i+1 {
+					end = j
+					break
+				}
 			}
-			if end == i+1 || end >= len(args) {
+			if end <= i+1 {
 				e.refuse(runnerReason("find " + t))
 				return
 			}
@@ -244,6 +255,12 @@ func (e *evaluator) find(args []shellWord, ctx evalCtx) {
 				return
 			}
 			i = end
+		case findPrimaries[t]:
+		case strings.HasPrefix(t, "-") || oneOf(t, "!", "(", ")", ","):
+			// -fprint, -fls and other primaries write files or run programs.
+			e.refuse(notUnderstood("find " + t + " is not a primary the hook allows"))
+			return
 		}
+		// Anything else is a starting path.
 	}
 }

@@ -61,16 +61,25 @@ func (e *evaluator) git(args []shellWord, ctx evalCtx) {
 	}
 	messages := oneOf(sub, "commit", "tag", "merge", "notes") || sub == "stash" && len(rest) > 0 && oneOf(rest[0].raw, "push", "save")
 	values := make([]string, len(rest))
+	messageValue := make([]bool, len(rest)) // the word is the value of -m or -F
+	next := ""                              // "m" or "F" when the previous word was that option
 	for k, w := range rest {
 		t, ok := w.literal()
+		isMessage := next == "m"
+		messageValue[k] = next != ""
+		wasValue := next != ""
+		next = ""
 		if !ok {
-			afterFlag := k > 0 && oneOf(rest[k-1].raw, "-m", "--message")
 			attached := strings.HasPrefix(w.raw, "--message=") || strings.HasPrefix(w.raw, "-m")
-			if !messages || !afterFlag && !attached || w.glob {
+			if !messages || !isMessage && !attached || w.glob {
 				e.refuse(computedReason)
 				return
 			}
 			t = "MESSAGE"
+		} else if messages && !wasValue && oneOf(t, "-m", "--message") {
+			next = "m"
+		} else if messages && !wasValue && oneOf(t, "-F", "--file") {
+			next = "F" // a file name: literal, but it may start with -
 		}
 		values[k] = t
 	}
@@ -91,8 +100,8 @@ func (e *evaluator) git(args []shellWord, ctx evalCtx) {
 		if len(t) < 2 || t[0] != '-' || t[1] == '-' {
 			continue
 		}
-		if k > 0 && oneOf(values[k-1], "-m", "-F") {
-			continue
+		if messageValue[k] {
+			continue // a message or message file that starts with -
 		}
 		letters := t[1:]
 		if letters[0] == 'm' && messages {
@@ -235,17 +244,18 @@ func (e *evaluator) gh(args []shellWord) {
 		}
 		rest = rest[1:]
 	}
-	for k, w := range rest {
-		if _, ok := w.literal(); ok {
+	textNext := false // the previous word was --body or --title, so this is its value
+	for _, w := range rest {
+		t, ok := w.literal()
+		isText := textNext
+		textNext = false
+		if ok {
+			textNext = !isText && oneOf(t, "--body", "-b", "--title", "-t")
 			continue
 		}
 		// A computed title or body (gh pr create --body "$(cat <<'EOF' ...)")
 		// is data; its substitution was checked.
-		flag := ""
-		if k > 0 {
-			flag = rest[k-1].raw
-		}
-		if w.glob || !oneOf(flag, "--body", "-b", "--title", "-t") && !strings.HasPrefix(w.raw, "--body=") && !strings.HasPrefix(w.raw, "--title=") {
+		if w.glob || !isText && !strings.HasPrefix(w.raw, "--body=") && !strings.HasPrefix(w.raw, "--title=") {
 			e.refuse(computedReason)
 			return
 		}
