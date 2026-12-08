@@ -45,8 +45,16 @@ func resolveNuGet(ctx context.Context, client HTTPClient, query models.Query) (V
 		versionSet[version] = struct{}{}
 	}
 	versions := sortedVersionKeys(versionSet)
+	// NuGet tools install the newest stable version unless asked for a
+	// prerelease, so latest skips prereleases when a stable version exists.
 	latest := ""
-	if len(versions) > 0 {
+	for _, version := range versions {
+		if !strings.Contains(version, "-") {
+			latest = version
+			break
+		}
+	}
+	if latest == "" && len(versions) > 0 {
 		latest = versions[0]
 	}
 

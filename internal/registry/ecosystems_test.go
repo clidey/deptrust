@@ -65,6 +65,26 @@ func TestResolveNuGetExactVersionCaseInsensitive(t *testing.T) {
 	}
 }
 
+func TestResolveNuGetLatestIsNewestStable(t *testing.T) {
+	client := fakeHTTPClient{responses: map[string]fakeResponse{
+		"/v3-flatcontainer/system.text.json/index.json": {
+			status: http.StatusOK,
+			body:   `{"versions":["9.0.0","10.0.0-preview.1","10.0.0-rc.2"]}`,
+		},
+	}}
+	got, err := resolveNuGet(context.Background(), client, models.Query{
+		Ecosystem: models.EcosystemNuGet,
+		Package:   "System.Text.Json",
+		Version:   models.LatestVersion,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != "9.0.0" || got.Latest != "9.0.0" {
+		t.Fatalf("version/latest = %q/%q, want 9.0.0, the newest stable release dotnet installs", got.Version, got.Latest)
+	}
+}
+
 func TestResolveCargoAllowsYankedExactVersionButExcludesItFromSuggestions(t *testing.T) {
 	client := fakeHTTPClient{responses: map[string]fakeResponse{
 		"/api/v1/crates/serde/versions": {
