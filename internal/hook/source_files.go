@@ -50,17 +50,11 @@ func (e *evaluator) noteSourceEdit(c shellCommand) {
 	if ok && (fileReaders[name] || isManager(name)) {
 		return
 	}
-	// git's read-only subcommands only print files; others can rewrite them.
-	if ok && name == "git" {
-		if sub, _ := c.words[1].literal(); oneOf(sub, "status", "log", "diff", "show", "blame", "grep", "ls-files", "cat-file",
-			"rev-parse", "describe", "branch", "tag", "remote", "fetch", "add", "commit", "push", "stage") {
-			return
-		}
-	}
 	if ok && oneOf(name, "sed", "perl", "ruby", "awk", "gawk") {
 		inPlace := false
 		for _, w := range c.words[1:] {
-			inPlace = inPlace || inPlaceOption(w.raw)
+			t, literal := w.literal()
+			inPlace = inPlace || !literal || inPlaceOption(t)
 		}
 		if !inPlace {
 			return // prints; -i edits in place
@@ -83,6 +77,10 @@ func (e *evaluator) noteSourceEdit(c shellCommand) {
 // (-ni, -pi.bak, -Ei).
 func inPlaceOption(raw string) bool {
 	if raw == "inplace" || strings.HasPrefix(raw, "--in-place") {
+		return true
+	}
+	// GNU getopt accepts any unambiguous prefix: --in, --in-pl.
+	if long, _, _ := strings.Cut(raw, "="); len(long) >= 3 && strings.HasPrefix("--in-place", long) {
 		return true
 	}
 	if !strings.HasPrefix(raw, "-") || strings.HasPrefix(raw, "--") {

