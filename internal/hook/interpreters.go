@@ -24,20 +24,49 @@ var pythonManagerModules = set("pip", "pip3", "pipx", "poetry", "pdm", "pipenv",
 // pipe, such as a downloaded script, is refused. Script files run as usual.
 func (e *evaluator) interpreter(name string, args []shellWord, ctx evalCtx) {
 	if pythonRE.MatchString(name) {
-		for i := 0; i+1 < len(args); i++ {
-			t, _ := args[i].literal()
-			if t == "-c" {
-				break
-			}
-			if t == "-m" {
-				module, ok := args[i+1].literal()
-				if ok && pythonManagerModules[module] {
-					e.manager(module, args[i+2:], ctx)
+		for i := 0; i < len(args); i++ {
+			t, ok := args[i].literal()
+			if !ok {
+				// A computed option could be -m pip; a computed script path
+				// ("$TMPDIR/x.py") is just a script.
+				if strings.HasPrefix(args[i].raw, "-") {
+					e.computedWords(name, args[i:i+1])
+					return
 				}
-				return
-			}
-			if !strings.HasPrefix(t, "-") {
 				break
+			}
+			if t == "-" || !strings.HasPrefix(t, "-") || strings.HasPrefix(t, "--") {
+				break
+			}
+			// Short options cluster like CPython reads them: -Im pip, -mpip.
+			// -c ends option parsing; -m takes the rest of the word, or the
+			// next word, as the module.
+			cluster := t[1:]
+			if c := strings.IndexAny(cluster, "cm"); c >= 0 {
+				if cluster[c] == 'c' {
+					break
+				}
+				module, rest := cluster[c+1:], args[i+1:]
+				if module == "" {
+					if len(rest) == 0 {
+						return
+					}
+					var literal bool
+					if module, literal = rest[0].literal(); !literal {
+						e.computedWords(name+" -m", rest[:1])
+						return
+					}
+					rest = rest[1:]
+				}
+				if top, _, _ := strings.Cut(module, "."); pythonManagerModules[top] || pythonManagerModules[module] {
+					e.manager(top, rest, ctx)
+					return
+				}
+				break
+			}
+			// Options that take a value in the next word.
+			if strings.ContainsAny(cluster[len(cluster)-1:], "WX") && i+1 < len(args) {
+				i++
 			}
 		}
 	}

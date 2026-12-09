@@ -31,14 +31,14 @@ func isSourceFile(p string) bool {
 // Programs that only read the files they are given.
 var fileReaders = set("cat", "head", "tail", "less", "more", "bat", "grep", "egrep", "fgrep", "rg", "ag", "ls", "stat",
 	"wc", "diff", "jq", "yq", "file", "du", "shasum", "sha256sum", "md5", "md5sum", "cmp", "code", "open", "nl", "column",
-	"tree", "find", "deptrust", "git", "gh", "test", "[", "echo", "printf", "realpath", "dirname", "basename", "readlink")
+	"tree", "find", "deptrust", "gh", "test", "[", "echo", "printf", "realpath", "dirname", "basename", "readlink")
 
 // noteSourceEdit records a command that may write a registry setting or a
 // manifest: an output redirection to one, or one named in the arguments of a
 // program that is not known only to read.
 func (e *evaluator) noteSourceEdit(c shellCommand) {
 	for _, r := range c.redirs {
-		if oneOf(r.op, ">", ">>", ">|", "&>", "&>>", ">&") && isSourceFile(r.target.text()) {
+		if oneOf(r.op, ">", ">>", ">|", ">!", ">>!", ">>|", "&>", "&>>", ">&") && isSourceFile(r.target.text()) {
 			e.sourceEdit = r.target.text()
 			return
 		}
@@ -50,10 +50,17 @@ func (e *evaluator) noteSourceEdit(c shellCommand) {
 	if ok && (fileReaders[name] || isManager(name)) {
 		return
 	}
+	// git's read-only subcommands only print files; others can rewrite them.
+	if ok && name == "git" {
+		if sub, _ := c.words[1].literal(); oneOf(sub, "status", "log", "diff", "show", "blame", "grep", "ls-files", "cat-file",
+			"rev-parse", "describe", "branch", "tag", "remote", "fetch", "add", "commit", "push", "stage") {
+			return
+		}
+	}
 	if ok && oneOf(name, "sed", "perl", "ruby", "awk", "gawk") {
 		inPlace := false
 		for _, w := range c.words[1:] {
-			inPlace = inPlace || strings.HasPrefix(w.raw, "-i") || strings.HasPrefix(w.raw, "--in-place") || w.raw == "inplace"
+			inPlace = inPlace || inPlaceOption(w.raw)
 		}
 		if !inPlace {
 			return // prints; -i edits in place
@@ -69,6 +76,19 @@ func (e *evaluator) noteSourceEdit(c shellCommand) {
 			return
 		}
 	}
+}
+
+// inPlaceOption reports whether a sed, perl or ruby option edits files in
+// place: -i on its own, with a suffix, or inside a short-option cluster
+// (-ni, -pi.bak, -Ei).
+func inPlaceOption(raw string) bool {
+	if raw == "inplace" || strings.HasPrefix(raw, "--in-place") {
+		return true
+	}
+	if !strings.HasPrefix(raw, "-") || strings.HasPrefix(raw, "--") {
+		return false
+	}
+	return strings.Contains(raw[1:], "i")
 }
 
 func sourceEditReason(file string) string {

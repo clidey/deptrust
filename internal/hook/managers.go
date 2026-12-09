@@ -90,7 +90,9 @@ func (e *evaluator) manager(name string, args []shellWord, ctx evalCtx) {
 			before := positionals(values[:i])
 			subVerb := len(before) == 1 && oneOf(before[0], "global", "config", "c", "set", "pkg", "cache", "env", "plugin",
 				"tool", "mod", "work", "pip", "policies", "workload", "package", "new", "pm", "self", "x", "exec", "dlx")
-			if !strings.HasPrefix(w.raw, "-") && (len(before) == 0 || subVerb) {
+			// A computed option there could also hide the subcommand
+			// (pnpm "$opt" add x with opt=--silent), so it is refused too.
+			if len(before) == 0 || subVerb {
 				m.refuse()
 				return
 			}

