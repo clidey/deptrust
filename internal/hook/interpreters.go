@@ -22,52 +22,75 @@ var pythonManagerModules = set("pip", "pip3", "pipx", "poetry", "pdm", "pipenv",
 // modules are parsed like the managers; inline code and code read on stdin
 // are refused when they name an install literally; a program read from a
 // pipe, such as a downloaded script, is refused. Script files run as usual.
+// pythonModule reads Python's options the way CPython does and returns the
+// module -m names and the arguments after it (module "" when there is none).
+// Short options cluster (-Im pip, -mpip); -W and -X take the rest of the word
+// or the next word; -c ends the options. ok is false when it refused the
+// command: an unknown long option or a computed option word could hide -m.
+func (e *evaluator) pythonModule(name string, args []shellWord) (module string, rest []shellWord, ok bool) {
+	for i := 0; i < len(args); i++ {
+		t, literal := args[i].literal()
+		if !literal {
+			// A computed script path ("$TMPDIR/x.py") is just a script.
+			if strings.HasPrefix(args[i].raw, "-") {
+				e.computedWords(name, args[i:i+1])
+				return "", nil, false
+			}
+			return "", nil, true
+		}
+		if t == "-" || t == "--" || !strings.HasPrefix(t, "-") {
+			return "", nil, true
+		}
+		if strings.HasPrefix(t, "--") {
+			long, _, hasValue := strings.Cut(t, "=")
+			switch long {
+			case "--help", "--version", "--help-env", "--help-xoptions", "--help-all":
+			case "--check-hash-based-pycs":
+				if !hasValue {
+					i++
+				}
+			default:
+				e.refuse(runnerReason(name + " " + long))
+				return "", nil, false
+			}
+			continue
+		}
+	cluster:
+		for j := 1; j < len(t); j++ {
+			switch t[j] {
+			case 'c':
+				return "", nil, true
+			case 'm':
+				if j+1 < len(t) {
+					return t[j+1:], args[i+1:], true
+				}
+				if i+1 >= len(args) {
+					return "", nil, true
+				}
+				m, literal := args[i+1].literal()
+				if !literal {
+					e.computedWords(name+" -m", args[i+1:i+2])
+					return "", nil, false
+				}
+				return m, args[i+2:], true
+			case 'W', 'X':
+				if j+1 == len(t) {
+					i++
+				}
+				break cluster
+			}
+		}
+	}
+	return "", nil, true
+}
+
 func (e *evaluator) interpreter(name string, args []shellWord, ctx evalCtx) {
 	if pythonRE.MatchString(name) {
-		for i := 0; i < len(args); i++ {
-			t, ok := args[i].literal()
-			if !ok {
-				// A computed option could be -m pip; a computed script path
-				// ("$TMPDIR/x.py") is just a script.
-				if strings.HasPrefix(args[i].raw, "-") {
-					e.computedWords(name, args[i:i+1])
-					return
-				}
-				break
-			}
-			if t == "-" || !strings.HasPrefix(t, "-") || strings.HasPrefix(t, "--") {
-				break
-			}
-			// Short options cluster like CPython reads them: -Im pip, -mpip.
-			// -c ends option parsing; -m takes the rest of the word, or the
-			// next word, as the module.
-			cluster := t[1:]
-			if c := strings.IndexAny(cluster, "cm"); c >= 0 {
-				if cluster[c] == 'c' {
-					break
-				}
-				module, rest := cluster[c+1:], args[i+1:]
-				if module == "" {
-					if len(rest) == 0 {
-						return
-					}
-					var literal bool
-					if module, literal = rest[0].literal(); !literal {
-						e.computedWords(name+" -m", rest[:1])
-						return
-					}
-					rest = rest[1:]
-				}
-				if top, _, _ := strings.Cut(module, "."); pythonManagerModules[top] || pythonManagerModules[module] {
-					e.manager(top, rest, ctx)
-					return
-				}
-				break
-			}
-			// Options that take a value in the next word.
-			if strings.ContainsAny(cluster[len(cluster)-1:], "WX") && i+1 < len(args) {
-				i++
-			}
+		if module, rest, ok := e.pythonModule(name, args); !ok {
+			return
+		} else if top, _, _ := strings.Cut(module, "."); pythonManagerModules[top] {
+			e.manager(top, rest, ctx)
+			return
 		}
 	}
 	// Inline code from a variable or substitution cannot be read.
