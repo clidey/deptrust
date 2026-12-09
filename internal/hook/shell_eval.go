@@ -7,13 +7,16 @@ import (
 	"strings"
 )
 
-// The evaluator walks the commands the lexer read and allows the whole
-// command only if it understands every program it runs: package managers are
-// parsed and their packages checked, data programs are allowlisted in forms
-// that cannot run anything, shells and code-taking builtins are followed into
-// the literal code they run, and any other program is allowed only with
-// literal arguments that do not mention an install. Everything else is
-// refused.
+// The hook checks commands that add, update, pin or download and run
+// dependencies, and lets everything else through. The evaluator walks the
+// commands the lexer reads: package managers are parsed and their packages
+// checked; wrappers, shells, eval and remote clients are followed into the
+// commands they run. It refuses only when a dependency command is involved in
+// a place it cannot read exactly: a computed program name, computed code for a
+// shell or eval, a downloaded script piped into a shell, or shell syntax the
+// lexer does not model that mentions an install. It is not a sandbox: an
+// install deliberately hidden, for example written into a script that is then
+// run, is not caught.
 
 type stdinKind int
 
@@ -53,27 +56,23 @@ type hookRequest struct {
 }
 
 type evaluator struct {
-	requests  []hookRequest
-	err       error
-	depth     int
-	written   map[string]bool // files this command writes
-	wroteCode bool            // it writes a file that is not plain data
-	assigned  map[string]bool // variables this command sets
-	// Scripts run unread because git tracks them unchanged, and whether
-	// anything in the command may change files.
-	trustCache map[string]bool
-	trustRuns  int
-	mutated    bool
+	requests []hookRequest
+	err      error
+	depth    int
+	// sourceVariable names a variable this command sets that changes where
+	// packages come from (npm_config_registry, GOPROXY, PIP_INDEX_URL).
+	sourceVariable string
+	// sourceEdit names a registry setting or manifest the command may
+	// change; installs records any install, including one from a lockfile.
+	sourceEdit string
+	installs   bool
+	// values holds literal values the command assigns to variables.
+	values map[string]string
+	// text is the whole command, for checks across a pipeline.
+	text string
 	// remote: the evaluator reads a command that runs in a container or on
-	// another host; only its installs are checked.
+	// another host.
 	remote bool
-}
-
-func (e *evaluator) assign(name string) {
-	if e.assigned == nil {
-		e.assigned = map[string]bool{}
-	}
-	e.assigned[name] = true
 }
 
 const maxEvalDepth = 8
@@ -102,10 +101,13 @@ func ParseInstallCommand(command string) ([]packageRequest, error) {
 }
 
 func parseShellCommand(command, cwd string) ([]hookRequest, error) {
-	e := &evaluator{}
+	e := &evaluator{text: command}
 	e.runText(command, evalCtx{dir: dirState{path: cwd, known: true}})
-	if e.err == nil && e.trustRuns > 0 && e.mutated {
-		e.refuse(trustedMutationReason)
+	if e.err == nil && e.sourceVariable != "" && len(e.requests) > 0 {
+		e.refuse(sourceVariableReason(e.sourceVariable))
+	}
+	if e.err == nil && e.sourceEdit != "" && (len(e.requests) > 0 || e.installs) {
+		e.refuse(sourceEditReason(e.sourceEdit))
 	}
 	if e.err != nil {
 		return nil, e.err
@@ -120,22 +122,27 @@ func (e *evaluator) runText(code string, ctx evalCtx) {
 	e.depth++
 	defer func() { e.depth-- }()
 	if e.depth > maxEvalDepth {
-		e.refuse(notUnderstood("shells and eval are nested too deeply"))
+		e.unreadable(code, "shells and eval are nested too deeply")
 		return
 	}
 	script, comment, err := parseShell(code, false)
 	if err != nil {
-		e.refuse(notUnderstood(err.Error()))
+		e.unreadable(code, err.Error())
 		return
 	}
 	e.script(script, ctx)
 	if comment && !e.failed() {
-		literal, _, err := parseShell(code, true)
-		if err != nil {
-			e.refuse(notUnderstood("a # comment hides text that is not a plain command: " + err.Error()))
-			return
+		if literal, _, err := parseShell(code, true); err == nil {
+			e.script(literal, ctx)
 		}
-		e.script(literal, ctx)
+	}
+}
+
+// unreadable handles code the lexer does not model: it is allowed unless it
+// mentions an install or downloads something and runs it.
+func (e *evaluator) unreadable(code, why string) {
+	if mentionsInstallText(code) || downloadsAndRuns(code) || computedInstall(code) {
+		e.refuse(notUnderstood(why))
 	}
 }
 
@@ -145,7 +152,7 @@ func (e *evaluator) script(sc *shellScript, ctx evalCtx) dirState {
 		if e.failed() {
 			return dir
 		}
-		inPipe := c.op == "|" || k > 0 && sc.commands[k-1].op == "|"
+		inPipe := c.op == "|" || c.op == "&" || k > 0 && sc.commands[k-1].op == "|"
 		stdin := ctx.stdin
 		if k > 0 && sc.commands[k-1].op == "|" {
 			stdin = stdinSource{kind: stdinPipe}
@@ -179,6 +186,9 @@ func (e *evaluator) command(c shellCommand, ctx evalCtx) dirState {
 		switch r.op {
 		case "<":
 			stdin = stdinSource{kind: stdinFile}
+			if r.target.hasSubst() {
+				stdin = stdinSource{kind: stdinPipe} // < <(curl ...)
+			}
 		case "<<", "<<-":
 			stdin = stdinSource{kind: stdinText, text: *r.body}
 		case "<<<":
@@ -189,45 +199,36 @@ func (e *evaluator) command(c shellCommand, ctx evalCtx) dirState {
 			}
 		case "<&":
 			stdin = stdinSource{kind: stdinUnknown}
-		case ">&":
-			if t, ok := r.target.literal(); ok && (t == "-" || isDigits(t)) {
-				continue
-			}
-			e.write(r.target, ctx.dir)
-		default: // > >> >| &> &>>
-			e.write(r.target, ctx.dir)
 		}
 	}
-	if e.failed() {
-		return ctx.dir
+	for _, a := range c.assigns {
+		e.noteAssignment(a.name)
+		if len(c.words) == 0 {
+			e.noteValue(a)
+		}
+		// P='pnpm add x' or GIT_EDITOR='npm install y': the install may run
+		// from the variable, where the hook cannot follow it.
+		if mentionsInstallText(a.value.text()) {
+			e.refuse(notUnderstood("the variable " + a.name + " holds an install command"))
+			return ctx.dir
+		}
+	}
+	if c.group != nil {
+		e.script(c.group, evalCtx{dir: ctx.dir, stdin: stdin})
+		return ctx.dir // a subshell's cd stays inside it
 	}
 	if c.loop != nil {
-		e.assign(c.loop.name)
-		for _, w := range c.loop.items {
-			if w.hasSubst() {
-				e.refuse(notUnderstood("a for loop over the output of $(...) is not supported; list the words literally"))
-				return ctx.dir
-			}
-		}
 		after := e.script(c.loop.body, evalCtx{dir: ctx.dir, stdin: stdin})
 		if after != ctx.dir {
 			return dirState{}
 		}
 		return ctx.dir
 	}
+	e.noteSourceEdit(c)
 	if len(c.words) == 0 {
-		if len(c.redirs) > 0 {
-			e.refuse(notUnderstood("a redirection without a command runs zsh's NULLCMD or READNULLCMD"))
-			return ctx.dir
-		}
-		e.assignments(c.assigns)
-		e.mutated = true // a shell variable can change how a trusted script resolves
 		return ctx.dir
 	}
-	trustedBefore := e.trustRuns
-	next := e.simple(c.assigns, c.words, evalCtx{dir: ctx.dir, stdin: stdin})
-	e.noteMutation(c, trustedBefore, next)
-	return next
+	return e.simple(c.assigns, c.words, evalCtx{dir: ctx.dir, stdin: stdin})
 }
 
 func allWords(c shellCommand) []shellWord {
@@ -244,19 +245,80 @@ func allWords(c shellCommand) []shellWord {
 	return words
 }
 
-// assignments checks variable assignments: literal values only, and never a
-// variable that makes a program load or run code.
-func (e *evaluator) assignments(assigns []assignment) {
-	for _, a := range assigns {
-		e.assign(a.name)
-		if _, ok := a.value.literal(); !ok || a.value.tilde {
-			e.refuse(notUnderstood("the value of " + a.name + " is computed; assign literal values only"))
-			return
+// noteValue records a variable's literal value, so $ADB shell ... runs the
+// program the command assigned. A computed value is forgotten.
+func (e *evaluator) noteValue(a assignment) {
+	if e.values == nil {
+		e.values = map[string]string{}
+	}
+	if a.value.hasSubst() {
+		delete(e.values, a.name)
+		return
+	}
+	e.values[a.name] = a.value.text()
+}
+
+// resolveProgram returns the program a computed word runs when its last path
+// segment is literal: $ANDROID_HOME/platform-tools/adb runs adb, and so does
+// $ADB after ADB=~/Library/Android/sdk/platform-tools/adb. A value with
+// plain words after the program (A="$SDK/adb -s emulator-5554") is read as
+// those words, as bash splits it.
+func (e *evaluator) resolveProgram(w shellWord) ([]shellWord, bool) {
+	text := w.text()
+	var extra []string
+	if len(w.parts) == 1 && w.parts[0].kind == partParam {
+		v, ok := e.values[w.parts[0].text]
+		if !ok {
+			return nil, false
 		}
-		if dangerousVariable(a.name) {
-			e.refuse(dangerousVariableReason(a.name))
-			return
+		fields := strings.Fields(v)
+		if len(fields) == 0 {
+			return nil, false
 		}
+		text, extra = fields[0], fields[1:]
+	}
+	base := text
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	} else if strings.Contains(text, "$") {
+		return nil, false
+	}
+	if base == "" || strings.ContainsAny(base, " \t$`*?[{()") {
+		return nil, false
+	}
+	words := []shellWord{plainWord(base)}
+	for _, f := range extra {
+		if strings.ContainsAny(f, "$`*?[]{}()'\"\\~") {
+			return nil, false
+		}
+		words = append(words, plainWord(f))
+	}
+	return words, true
+}
+
+// computedProgramInstalls reports a computed program name that may be a
+// package manager: its arguments start with an install verb ($PM install x,
+// $(which pnpm) add y) or mention an install.
+func computedProgramInstalls(words []shellWord) bool {
+	for _, w := range words[1:] {
+		t, ok := w.literal()
+		if !ok {
+			continue
+		}
+		if !strings.HasPrefix(t, "-") {
+			if mentionVerbs[strings.ToLower(t)] || oneOf(t, "x", "exec", "dlx") {
+				return true
+			}
+			break
+		}
+	}
+	return mentionsInstallText(strings.Join(wordTexts(words), " "))
+}
+
+// noteAssignment records a variable that changes where packages come from.
+func (e *evaluator) noteAssignment(name string) {
+	if e.sourceVariable == "" && packageSourceVariable(name) {
+		e.sourceVariable = name
 	}
 }
 
@@ -287,92 +349,152 @@ func literalNoQuotes(w shellWord) bool {
 	return true
 }
 
+// Shell keywords and precommand modifiers before a command: the command
+// after them runs as usual (then pnpm add x runs pnpm add x).
+var commandPrefixes = set("if", "then", "else", "elif", "fi", "while", "until", "do", "done", "{", "}", "!", "time",
+	"nocorrect", "noglob", "-", "builtin", "nohup", "exec", "command", "repeat")
+
 // simple evaluates a simple command given as words; wrappers such as env and
 // xargs call it again with the command they run.
 func (e *evaluator) simple(assigns []assignment, words []shellWord, ctx evalCtx) dirState {
-	e.assignments(assigns)
-	if e.failed() || len(words) == 0 {
+	if len(words) == 0 {
 		return ctx.dir
 	}
-	name, path, ok := programName(words[0])
+	name, _, ok := programName(words[0])
 	if !ok {
-		e.refuse(computedReason)
+		if words[0].raw == "{" || words[0].raw == "}" {
+			return e.simple(nil, words[1:], ctx)
+		}
+		if words[0].raw == "[[" {
+			return ctx.dir // a test
+		}
+		if resolved, found := e.resolveProgram(words[0]); found {
+			return e.simple(assigns, append(resolved, words[1:]...), ctx)
+		}
+		if words[0].raw == computedWord().raw {
+			// xargs env, find -exec {}: the program comes from data.
+			e.refuse(computedReason)
+			return ctx.dir
+		}
+		// $PM install x, $(which pnpm) add x: the program cannot be read,
+		// and may be a package manager.
+		if computedProgramInstalls(words) {
+			e.refuse(computedReason)
+		}
 		return ctx.dir
 	}
 	args := words[1:]
-	if strings.ContainsAny(path, `/\`) {
-		e.execPath(path, args, ctx)
+	if base, suffixed := windowsSuffixed(name); suffixed && isManager(base) {
+		e.refuse(notUnderstood("Windows program names such as " + name + " are not followed"))
 		return ctx.dir
 	}
-	if base, suffixed := windowsSuffixed(name); suffixed {
-		e.refuse(notUnderstood("Windows program names such as " + base + " with an extension are not followed"))
-		return ctx.dir
-	}
-	if len(assigns) > 0 && isManager(name) {
-		// Variables such as CI or NODE_ENV change what a manager installs.
-		e.refuse(simpleInstallReason)
-		return ctx.dir
-	}
-	if len(assigns) > 0 && (shellBuiltins[name] || reservedWords[name]) {
-		e.refuse(notUnderstood("an assignment before a builtin may stay set for the rest of the command"))
-		return ctx.dir
+	if commandPrefixes[name] {
+		return e.prefixed(name, args, ctx)
 	}
 	switch {
-	case reservedWords[name] && name != "time" || name == "[[":
-		e.refuse(notUnderstood("the shell keyword " + name + " is not supported"))
-	case name == "time":
-		if len(args) > 0 && strings.HasPrefix(args[0].raw, "-") {
-			e.refuse(notUnderstood("options to time are read differently by zsh and bash"))
-			return ctx.dir
-		}
-		return e.simple(nil, args, ctx)
 	case name == "cd" || name == "pushd":
 		return changeDir(args, ctx.dir)
 	case name == "popd":
 		return dirState{}
+	case isManager(name):
+		before := len(e.requests)
+		e.manager(name, args, ctx)
+		if len(assigns) > 0 && len(e.requests) > before {
+			// Variables such as CI or NODE_ENV change what a manager installs.
+			e.refuse(simpleInstallReason)
+		}
 	case shells[name]:
 		e.shell(name, args, ctx)
 	case codeBuiltins[name]:
 		e.codeBuiltin(name, args, ctx)
-	case dataBuiltins[name]:
-		e.dataBuiltin(name, args)
-	case shellBuiltins[name]:
-		e.refuse(notUnderstood("the shell builtin " + name + " can change how later commands run or evaluate its arguments"))
+	case name == "alias" || name == "function":
+		if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+			e.refuse(runnerReason(name))
+		}
+	case shellBuiltins[name] || dataBuiltins[name]:
+		e.builtinArgs(name, args)
 	case wrappers[name]:
-		e.wrapper(name, assigns, args, ctx)
+		e.wrapper(name, args, ctx)
 	case remoteClients[name]:
 		e.remoteClient(name, args, ctx)
-	case commandRunners[name]:
-		e.refuse(runnerReason(name))
 	case isInterpreter(name):
 		e.interpreter(name, args, ctx)
-	case isManager(name):
-		e.manager(name, args, ctx)
+	case name == "gh" && ghExtensionInstall(args):
+		e.refuse(ghExtensionReason)
 	default:
-		if handled := e.program(name, args, ctx); !handled {
-			e.unknownProgram(name, args, ctx)
-		}
+		e.programArgs(name, args)
 	}
 	return ctx.dir
 }
 
-// unknownProgram allows a program the hook knows nothing about only with
-// literal arguments, and only if nothing it is given mentions an install.
-func (e *evaluator) unknownProgram(name string, args []shellWord, ctx evalCtx) {
+// prefixed evaluates the command after a shell keyword or precommand
+// modifier.
+func (e *evaluator) prefixed(name string, args []shellWord, ctx evalCtx) dirState {
+	switch name {
+	case "command":
+		if len(args) > 0 && oneOf(args[0].raw, "-v", "-V") {
+			return ctx.dir
+		}
+		for len(args) > 0 && strings.HasPrefix(args[0].raw, "-") {
+			args = args[1:]
+		}
+	case "exec":
+		for len(args) > 0 && strings.HasPrefix(args[0].raw, "-") {
+			if args[0].raw == "-a" && len(args) > 1 {
+				args = args[1:]
+			}
+			args = args[1:]
+		}
+	case "time":
+		for len(args) > 0 && strings.HasPrefix(args[0].raw, "-") {
+			args = args[1:]
+		}
+	case "repeat":
+		if len(args) > 0 {
+			args = args[1:] // the count
+		}
+	}
+	return e.simple(nil, args, ctx)
+}
+
+// builtinArgs refuses an install hidden in a builtin's arguments where zsh
+// evaluates them as code: printf %d, test, shift and read evaluate
+// subscripts, which run $(...).
+func (e *evaluator) builtinArgs(name string, args []shellWord) {
+	// These run their arguments as code, or keep them in a variable that
+	// may be run later.
+	takesCode := oneOf(name, "complete", "bind", "fc", "emulate", "sched", "zle", "export", "declare", "typeset", "local",
+		"readonly", "integer", "float")
 	for _, w := range args {
-		if _, ok := w.literal(); !ok {
-			e.refuse(notUnderstood(name + " is not a program the hook knows, so its arguments must be literal"))
+		if a, ok := assignmentWord(w); ok && takesCode {
+			e.noteAssignment(a.name) // export npm_config_registry=...
+		}
+		// Only the literal text: a real substitution is checked as a command.
+		var b strings.Builder
+		for _, p := range w.parts {
+			if p.kind == partLit {
+				b.WriteString(p.text)
+			}
+		}
+		t := b.String()
+		if (takesCode || strings.Contains(t, "$(") || strings.Contains(t, "`")) && mentionsInstallText(t) {
+			e.refuse(notUnderstood("an install inside an argument zsh may evaluate (" + name + ")"))
 			return
 		}
 	}
-	text := append([]string{name}, wordTexts(args)...)
-	if ctx.stdin.kind == stdinText {
-		text = append(text, ctx.stdin.text)
-	}
-	if mentionsInstallText(strings.Join(text, " ")) {
-		e.refuse(runnerReason(name))
-	}
 }
+
+func ghExtensionInstall(args []shellWord) bool {
+	var sub []string
+	for _, w := range args {
+		if !strings.HasPrefix(w.raw, "-") {
+			sub = append(sub, w.raw)
+		}
+	}
+	return len(sub) >= 2 && oneOf(sub[0], "extension", "ext", "extensions") && oneOf(sub[1], "install", "upgrade")
+}
+
+const ghExtensionReason = "deptrust cannot vet GitHub CLI extensions: gh extension install and upgrade run code from that repository. Ask the user to install it themselves"
 
 func changeDir(args []shellWord, dir dirState) dirState {
 	for len(args) > 0 && oneOf(args[0].raw, "-P", "-L", "--") {
@@ -423,3 +545,6 @@ func windowsSuffixed(name string) (string, bool) {
 	}
 	return name, false
 }
+
+// homeDir is the user's home directory; tests replace it.
+var homeDir = os.UserHomeDir

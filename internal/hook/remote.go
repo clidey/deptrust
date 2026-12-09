@@ -5,12 +5,10 @@ import (
 )
 
 // Commands that kubectl exec, docker exec, docker compose exec, docker run,
-// ssh and gcloud compute ssh pass on run in a container or on another host,
-// not on this machine. Their installs are checked like local ones (against
-// the public registry, since the remote configuration is not visible) and
-// refused when they cannot be read; anything else they run is allowed. The
-// clients' own options are still checked for local effects: configuration
-// files that run programs, local files they write, and host mounts.
+// ssh and gcloud compute ssh pass on run in a container or on another host.
+// Their installs are checked like local ones, against the public registry
+// since the remote configuration is not visible, and refused when they cannot
+// be read; anything else they run is allowed.
 
 var remoteClients = set("kubectl", "docker", "podman", "nerdctl", "ssh", "gcloud")
 
@@ -28,7 +26,7 @@ func (e *evaluator) remoteClient(name string, args []shellWord, ctx evalCtx) {
 }
 
 // splitDashDash returns the words before the first literal --, and those
-// after it (nil when there is none).
+// after it.
 func splitDashDash(args []shellWord) ([]shellWord, []shellWord, bool) {
 	for i, w := range args {
 		if t, ok := w.literal(); ok && t == "--" {
@@ -38,142 +36,91 @@ func splitDashDash(args []shellWord) ([]shellWord, []shellWord, bool) {
 	return args, nil, false
 }
 
-// clientValues returns the literal values of a client's own words; a
-// computed word could be any option, so it is refused.
-func (e *evaluator) clientValues(name string, words []shellWord) ([]string, bool) {
-	values, ok := literalWords(words)
-	if !ok {
-		e.refuse(notUnderstood(name + " options must be literal"))
-	}
-	return values, ok
-}
-
 var kubectlValued = set("-n", "--namespace", "--context", "--cluster", "--user", "-s", "--server", "--as", "--as-group",
 	"--request-timeout", "-v", "--v", "-l", "--selector", "-c", "--container", "-o", "--output", "--field-selector",
 	"--tail", "--since", "--since-time", "--timeout", "--image", "--for", "--target", "--profile", "--pod-running-timeout",
 	"-f", "--filename", "--replicas", "--type", "-p", "--patch", "--grace-period", "--address", "--sort-by", "--template",
-	"--restart", "--overrides", "--env", "--port", "--labels", "--retries", "--max-log-requests", "--limit-bytes")
-
-var kubectlCommands = set("get", "describe", "logs", "top", "explain", "version", "api-resources", "api-versions",
-	"config", "auth", "events", "rollout", "port-forward", "exec", "cp", "wait", "delete", "scale", "apply", "diff",
-	"label", "annotate", "patch", "create", "run", "cluster-info", "debug", "attach", "set", "expose", "autoscale",
-	"cordon", "uncordon", "drain", "taint", "certificate", "kustomize")
+	"--restart", "--overrides", "--env", "--port", "--labels", "--retries", "--kubeconfig", "--token", "--image-pull-policy",
+	"--serviceaccount", "--attach", "--stdin")
 
 func (e *evaluator) kubectl(args []shellWord, ctx evalCtx) {
 	local, remote, dash := splitDashDash(args)
-	values, ok := e.clientValues("kubectl", local)
-	if !ok {
-		return
-	}
 	var positional []string
-	for i := 0; i < len(values); i++ {
-		v := values[i]
-		option, _, hasValue := strings.Cut(v, "=")
+	for i := 0; i < len(local); i++ {
+		t, ok := local[i].literal()
+		if !ok {
+			continue
+		}
+		option, _, hasValue := strings.Cut(t, "=")
 		switch {
-		case strings.HasPrefix(option, "--kubeconfig") || strings.HasPrefix(option, "--enable-alpha-plugins") ||
-			strings.HasPrefix(option, "--enable-exec") || strings.HasPrefix(option, "--enable-helm") || strings.HasPrefix(option, "--helm-command"):
-			// A kubeconfig can name credential plugins, and kustomize plugins
-			// and helm run programs here.
-			e.refuse(runnerReason("kubectl " + option))
-			return
 		case kubectlValued[option] && !hasValue:
 			i++
-		case strings.HasPrefix(v, "-"):
+		case strings.HasPrefix(t, "-"):
 		default:
-			positional = append(positional, v)
+			positional = append(positional, t)
 		}
 	}
 	if len(positional) == 0 {
 		return
 	}
-	sub := positional[0]
-	if !kubectlCommands[sub] {
-		e.refuse(runnerReason("kubectl " + sub)) // plugins (krew and others) run here
-		return
-	}
-	switch sub {
-	case "config":
-		if len(positional) > 1 && !oneOf(positional[1], "view", "current-context", "get-contexts", "get-clusters", "get-users", "use-context") {
-			e.refuse(runnerReason("kubectl config " + positional[1]))
-		}
-	case "cp":
-		if len(positional) == 3 && !strings.Contains(positional[2], ":") {
-			e.writeTree(plainWord(positional[2]), ctx.dir)
-		}
-	case "exec", "run", "debug", "attach":
+	switch sub := positional[0]; {
+	case sub == "krew" && len(positional) > 1 && oneOf(positional[1], "install", "upgrade"):
+		e.cannotCheck("kubectl krew " + positional[1]) // downloads and installs plugins
+	case oneOf(sub, "exec", "run", "debug", "attach"):
 		if dash {
 			e.remoteWords(remote, ctx.stdin)
+		} else if len(positional) > 2 {
+			// kubectl run NAME CMD... and the old exec POD CMD... form.
+			words := make([]shellWord, 0, len(positional)-2)
+			for _, p := range positional[2:] {
+				words = append(words, plainWord(p))
+			}
+			e.remoteWords(words, ctx.stdin)
 		}
 	}
 }
 
-var dockerExecValued = set("-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file", "--detach-keys")
-var dockerExecFlags = set("-i", "-t", "-it", "-ti", "-d", "--interactive", "--tty", "--detach", "--privileged")
+var dockerExecValued = set("-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file", "--detach-keys", "--index")
 var dockerRunValued = set("-e", "--env", "--env-file", "--name", "-p", "--publish", "-w", "--workdir", "-u", "--user",
 	"--entrypoint", "--network", "--net", "-h", "--hostname", "-l", "--label", "--platform", "--pull", "--restart", "-m",
-	"--memory", "--cpus", "--add-host", "--dns", "--stop-signal", "--expose", "--shm-size", "--ulimit")
-var dockerRunFlags = set("--rm", "-i", "-t", "-it", "-ti", "-d", "--interactive", "--tty", "--detach", "--init",
-	"--read-only", "-P", "--publish-all", "-q", "--quiet")
-
-// docker container, image, volume and the other management groups repeat
-// exec, run, build and cp under another name, so they are not listed.
-var dockerReadCommands = set("ps", "logs", "images", "inspect", "version", "info", "stats", "top", "port", "pull",
-	"stop", "start", "restart", "rm", "rmi", "kill", "wait", "events", "history", "tag")
-var composeReadCommands = set("ps", "logs", "config", "images", "top", "version", "ls", "stop", "start", "restart",
-	"down", "pull", "kill", "events", "port")
+	"--memory", "--cpus", "--add-host", "--dns", "--stop-signal", "--expose", "--shm-size", "--ulimit", "-v", "--volume",
+	"--mount", "--cidfile", "--device", "--cap-add", "--cap-drop", "--security-opt", "--tmpfs", "--gpus", "--ipc", "--pid",
+	"--userns", "--log-driver", "--log-opt", "--health-cmd", "--label-file", "--link", "--volumes-from", "--runtime",
+	"--service-ports")
 
 func (e *evaluator) docker(name string, args []shellWord, ctx evalCtx) {
 	i := 0
 	for i < len(args) {
 		t, ok := args[i].literal()
-		if !ok {
-			e.refuse(notUnderstood(name + " options must be literal"))
-			return
-		}
-		if !strings.HasPrefix(t, "-") {
+		if !ok || !strings.HasPrefix(t, "-") {
 			break
 		}
 		option, _, hasValue := strings.Cut(t, "=")
-		switch {
-		case oneOf(option, "--context", "-c", "-H", "--host", "--log-level", "-l") && !hasValue:
-			i += 2
-		case oneOf(option, "--context", "-H", "--host", "--log-level", "-D", "--debug"):
+		if oneOf(option, "--context", "-c", "-H", "--host", "--log-level", "-l", "--config") && !hasValue {
 			i++
-		default:
-			e.refuse(runnerReason(name + " " + option)) // --config names credential helpers that run here
-			return
 		}
+		i++
 	}
 	if i >= len(args) {
 		return
 	}
 	sub, _ := args[i].literal()
 	rest := args[i+1:]
-	switch {
-	case sub == "exec":
-		e.containerCommand(name+" exec", rest, dockerExecFlags, dockerExecValued, false, ctx)
-	case sub == "run" || sub == "create":
-		e.containerCommand(name+" "+sub, rest, dockerRunFlags, dockerRunValued, true, ctx)
-	case sub == "compose":
-		e.compose(name, rest, ctx)
-	case sub == "cp":
-		values, ok := e.clientValues(name, rest)
-		if ok {
-			pos := positionals(values)
-			if len(pos) == 2 && !strings.Contains(pos[1], ":") {
-				e.writeTree(plainWord(pos[1]), ctx.dir)
-			}
-		}
-	case dockerReadCommands[sub]:
-		if _, ok := literalWords(rest); !ok {
-			e.refuse(notUnderstood(name + " " + sub + " arguments must be literal"))
-		}
-	default:
-		e.refuse(runnerReason(name + " " + sub)) // build, login, plugins and others act here
+	if sub == "container" && len(rest) > 0 {
+		sub, _ = rest[0].literal()
+		rest = rest[1:]
+	}
+	switch sub {
+	case "exec":
+		e.containerCommand(rest, dockerExecValued, ctx)
+	case "run", "create":
+		e.containerCommand(rest, dockerRunValued, ctx)
+	case "compose":
+		e.compose(rest, ctx)
 	}
 }
 
-func (e *evaluator) compose(name string, args []shellWord, ctx evalCtx) {
+func (e *evaluator) compose(args []shellWord, ctx evalCtx) {
 	i := 0
 	for i < len(args) {
 		t, ok := args[i].literal()
@@ -181,42 +128,26 @@ func (e *evaluator) compose(name string, args []shellWord, ctx evalCtx) {
 			break
 		}
 		if oneOf(t, "-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory") {
-			i += 2
-			continue
+			i++
 		}
-		e.refuse(runnerReason(name + " compose " + t))
-		return
+		i++
 	}
 	if i >= len(args) {
 		return
 	}
-	sub, ok := args[i].literal()
-	switch {
-	case !ok:
-		e.refuse(computedReason)
-	case sub == "exec":
-		e.containerCommand(name+" compose exec", args[i+1:], set("-T", "-d", "--detach", "--privileged", "-i", "--interactive", "-t", "--tty"),
-			set("-u", "--user", "-w", "--workdir", "-e", "--env", "--index"), false, ctx)
-	case composeReadCommands[sub]:
-		if _, ok := literalWords(args[i+1:]); !ok {
-			e.refuse(notUnderstood(name + " compose " + sub + " arguments must be literal"))
-		}
-	default:
-		// run and up mount what the compose file says; build and cp act here.
-		e.refuse(runnerReason(name + " compose " + sub))
+	if sub, _ := args[i].literal(); oneOf(sub, "exec", "run") {
+		e.containerCommand(args[i+1:], dockerRunValued, ctx)
 	}
 }
 
 // containerCommand reads `[options] CONTAINER|IMAGE [command...]` and checks
-// the command as one that runs in the container. Host mounts and privileged
-// containers can change this machine, so run refuses them.
-func (e *evaluator) containerCommand(what string, args []shellWord, flags, valued map[string]bool, run bool, ctx evalCtx) {
+// the command as one that runs in the container.
+func (e *evaluator) containerCommand(args []shellWord, valued map[string]bool, ctx evalCtx) {
 	i := 0
 	for ; i < len(args); i++ {
 		t, ok := args[i].literal()
 		if !ok {
-			e.refuse(notUnderstood(what + " options must be literal"))
-			return
+			break
 		}
 		if t == "--" {
 			i++
@@ -225,54 +156,25 @@ func (e *evaluator) containerCommand(what string, args []shellWord, flags, value
 		if !strings.HasPrefix(t, "-") {
 			break
 		}
-		option, value, hasValue := strings.Cut(t, "=")
-		switch {
-		case run && oneOf(option, "-v", "--volume", "--mount"):
-			if !hasValue {
-				if i+1 >= len(args) {
-					e.refuse(plantReason)
-					return
-				}
-				i++
-				value, _ = args[i].literal()
-			}
-			readOnly := strings.HasSuffix(value, ":ro") || option == "--mount" && (strings.Contains(value, ",readonly") || strings.Contains(value, ",ro"))
-			if !readOnly {
-				e.refuse(notUnderstood(what + " with a writable host mount can change files here; mount it read-only (:ro)"))
-				return
-			}
-		case valued[option] && !hasValue:
+		option, _, hasValue := strings.Cut(t, "=")
+		if valued[option] && !hasValue {
 			i++
-		case valued[option] || flags[t]:
-		default:
-			e.refuse(notUnderstood(what + " " + option + " is not an option the hook allows"))
-			return
 		}
 	}
 	if i >= len(args) {
 		return
 	}
-	if _, ok := args[i].literal(); !ok {
-		e.refuse(computedReason)
-		return
-	}
 	e.remoteWords(args[i+1:], ctx.stdin)
 }
 
-var sshFlags = "tTqvAaNfC46nxXYgkMKsG"
-var sshValued = "pilJLRDWcmbBeQ"
-var sshOptions = set("stricthostkeychecking", "userknownhostsfile", "connecttimeout", "batchmode", "serveraliveinterval",
-	"serveralivecountmax", "loglevel", "identitiesonly", "port", "user", "identityfile", "connectionattempts",
-	"forwardagent", "requesttty", "exitonforwardfailure", "hostkeyalgorithms", "pubkeyacceptedkeytypes",
-	"pubkeyacceptedalgorithms", "compression", "addkeystoagent", "updatehostkeys", "visualhostkey", "hashknownhosts")
+var sshValued = "pilJLRDWcmbBeQFESOow"
 
 func (e *evaluator) ssh(args []shellWord, ctx evalCtx) {
 	i := 0
 	for ; i < len(args); i++ {
 		t, ok := args[i].literal()
 		if !ok {
-			e.refuse(notUnderstood("ssh options must be literal"))
-			return
+			break
 		}
 		if t == "--" {
 			i++
@@ -282,54 +184,24 @@ func (e *evaluator) ssh(args []shellWord, ctx evalCtx) {
 			break
 		}
 		for k := 1; k < len(t); k++ {
-			letter := t[k]
-			if strings.IndexByte(sshFlags, letter) >= 0 {
-				continue
-			}
-			if letter != 'o' && strings.IndexByte(sshValued, letter) < 0 {
-				// -F config, -E log file, -S and -O control sockets, -w tunnels.
-				e.refuse(runnerReason("ssh -" + string(letter)))
-				return
-			}
-			value := t[k+1:]
-			if value == "" {
-				i++
-				if i >= len(args) {
-					e.refuse(notUnderstood("ssh -" + string(letter) + " needs a value"))
-					return
+			if strings.IndexByte(sshValued, t[k]) >= 0 {
+				if k == len(t)-1 {
+					i++ // the value is the next word
 				}
-				value, ok = args[i].literal()
-				if !ok {
-					e.refuse(computedReason)
-					return
-				}
+				break
 			}
-			if letter == 'o' {
-				key, _, _ := strings.Cut(strings.ReplaceAll(value, " ", "="), "=")
-				if !sshOptions[strings.ToLower(key)] {
-					// ProxyCommand, LocalCommand and others run programs here.
-					e.refuse(runnerReason("ssh -o " + key))
-					return
-				}
-			}
-			break
 		}
 	}
-	if i >= len(args) {
-		return
-	}
-	if _, ok := args[i].literal(); !ok {
-		e.refuse(computedReason)
-		return
-	}
-	command := args[i+1:]
-	if len(command) == 0 {
+	if i+1 >= len(args) {
 		return
 	}
 	// ssh joins its arguments with spaces, and the remote shell reads them.
+	command := args[i+1:]
 	values, ok := literalWords(command)
 	if !ok {
-		e.refuse(notUnderstood("a command for ssh must be literal; a variable or substitution here expands on this machine"))
+		if mentionsInstallText(strings.Join(wordTexts(command), " ")) || downloadsAndRuns(strings.Join(wordTexts(command), " ")) {
+			e.refuse(notUnderstood("a command for ssh is computed here and installs or downloads something"))
+		}
 		return
 	}
 	e.remoteScript(strings.Join(values, " "), ctx.stdin)
@@ -338,64 +210,38 @@ func (e *evaluator) ssh(args []shellWord, ctx evalCtx) {
 func (e *evaluator) gcloud(args []shellWord, ctx evalCtx) {
 	local, remote, dash := splitDashDash(args)
 	var positional []string
-	var command *string
 	for i := 0; i < len(local); i++ {
-		w := local[i]
-		t, ok := w.literal()
+		t, ok := local[i].literal()
 		if !ok {
-			if w.hasSubst() || w.glob {
-				e.refuse(notUnderstood("gcloud arguments must not be computed by a substitution or glob"))
-				return
-			}
-			continue // a variable such as $PROJECT: data
+			continue
 		}
 		option, value, hasValue := strings.Cut(t, "=")
 		switch {
 		case option == "--command":
-			if !hasValue {
+			if !hasValue && i+1 < len(local) {
 				i++
-				if i >= len(local) {
-					e.refuse(notUnderstood("--command needs a value"))
-					return
-				}
 				value, ok = local[i].literal()
 				if !ok {
-					e.refuse(notUnderstood("a command for gcloud must be literal; a variable or substitution here expands on this machine"))
-					return
+					text := local[i].text()
+					if mentionsInstallText(text) || downloadsAndRuns(text) {
+						e.refuse(notUnderstood("a command for gcloud is computed here and installs or downloads something"))
+					}
+					continue
 				}
 			}
-			command = &value
-		case oneOf(option, "--ssh-flag", "--flags-file", "--strict-host-key-checking-never", "--plain-never"):
-			e.refuse(runnerReason("gcloud " + option))
-			return
+			e.remoteScript(value, ctx.stdin)
 		case !strings.HasPrefix(t, "-"):
 			positional = append(positional, t)
 		}
 	}
-	if len(positional) >= 2 && positional[0] == "components" && oneOf(positional[1], "install", "update", "reinstall", "repositories") {
+	if len(positional) >= 2 && positional[0] == "components" && oneOf(positional[1], "install", "update", "reinstall") {
 		e.cannotCheck("gcloud components " + positional[1])
 		return
 	}
-	// scp, storage cp and rsync write their last operand when it is local.
-	for k := 0; k+1 < len(positional); k++ {
-		if oneOf(positional[k], "scp", "cp", "rsync") {
-			last := positional[len(positional)-1]
-			if !strings.Contains(last, ":") {
-				e.writeTree(plainWord(last), ctx.dir)
-			}
-			break
-		}
-	}
-	if command != nil {
-		e.remoteScript(*command, ctx.stdin)
-	}
 	if dash {
-		values, ok := literalWords(remote)
-		if !ok {
-			e.refuse(notUnderstood("a command for gcloud must be literal"))
-			return
+		if values, ok := literalWords(remote); ok {
+			e.remoteScript(strings.Join(values, " "), ctx.stdin)
 		}
-		e.remoteScript(strings.Join(values, " "), ctx.stdin)
 	}
 }
 
@@ -411,7 +257,10 @@ func (e *evaluator) remoteWords(words []shellWord, stdin stdinSource) {
 	}
 	values, ok := literalWords(words)
 	if !ok {
-		e.refuse(notUnderstood("a command for a container or another host must be literal; a variable or substitution here expands on this machine"))
+		text := strings.Join(wordTexts(words), " ")
+		if mentionsInstallText(text) || downloadsAndRuns(text) {
+			e.refuse(notUnderstood("a command for a container or another host is computed here and installs or downloads something"))
+		}
 		return
 	}
 	e.remoteArgv(values, stdin)
@@ -421,11 +270,7 @@ func (e *evaluator) remoteWords(words []shellWord, stdin stdinSource) {
 func (e *evaluator) remoteArgv(values []string, stdin stdinSource) {
 	e.depth++
 	defer func() { e.depth-- }()
-	if e.depth > maxEvalDepth {
-		e.refuse(notUnderstood("remote shells are nested too deeply"))
-		return
-	}
-	if len(values) == 0 {
+	if e.depth > maxEvalDepth || len(values) == 0 {
 		return
 	}
 	name := strings.ToLower(values[0])
@@ -437,24 +282,25 @@ func (e *evaluator) remoteArgv(values []string, stdin stdinSource) {
 	case followedShells[name]:
 		for k := 0; k < len(args); k++ {
 			t := args[k]
-			if t == "--" || !strings.HasPrefix(t, "-") {
-				// A script file there: it cannot be read here, and runs there.
-				return
+			if shellValueOptions[t] {
+				k++ // the option's value
+				continue
 			}
-			if strings.Contains(t, "c") && !strings.HasPrefix(t, "--") {
-				if k+1 >= len(args) {
-					return
+			if t == "--" || !strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "+") {
+				return // a script file there
+			}
+			if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.Contains(t, "c") {
+				if k+1 < len(args) {
+					e.remoteScript(args[k+1], stdinSource{kind: stdinUnknown})
 				}
-				e.remoteScript(args[k+1], stdinSource{kind: stdinUnknown})
 				return
 			}
 		}
 		// The shell reads commands from stdin.
 		switch stdin.kind {
-		case stdinNull:
 		case stdinText:
 			e.remoteScript(stdin.text, stdinSource{kind: stdinUnknown})
-		default:
+		case stdinPipe, stdinUnknown:
 			e.refuse(pipedShellReason(name + " in a container or on another host"))
 		}
 	case isManager(name):
@@ -463,52 +309,47 @@ func (e *evaluator) remoteArgv(values []string, stdin stdinSource) {
 		e.remoteManager(args[1], args[2:])
 	case name == "eval":
 		e.remoteScript(strings.Join(args, " "), stdin)
-	case oneOf(name, "source", ".") && len(args) > 0 && strings.HasPrefix(args[0], "/dev/"):
-		e.refuse(pipedShellReason(name + " in a container or on another host"))
-	case codeInterpreter(name) && remoteCodeFromStdin(args) && stdin.kind != stdinNull && stdin.kind != stdinText:
-		// curl ... | python3 there runs downloaded code.
-		e.refuse(pipedShellReason(name + " in a container or on another host"))
+	case wrappers[name] || commandPrefixes[name]:
+		// sudo, env, nice ... there: check the command they run.
+		words := make([]shellWord, len(values))
+		for i, v := range values {
+			words[i] = plainWord(v)
+		}
+		r := &evaluator{remote: true, depth: e.depth}
+		r.simple(nil, words, evalCtx{})
+		e.adoptRemote(r)
+	case codeInterpreter(name) && readsProgramFromStdin(plainWords(args)) && (stdin.kind == stdinPipe || stdin.kind == stdinUnknown):
+		e.refuse(pipedShellReason(name + " in a container or on another host")) // curl ... | python3
 	default:
-		// Anything else runs there; refuse only if it plainly hides an install
-		// (sudo pnpm add x, env pnpm add x).
-		if mentionsInstallText(strings.Join(values, " ")) {
+		if mentionsInstallText(strings.Join(values, " ")) && (isInterpreter(name) || commandRunners[name]) {
 			e.refuse(runnerReason(name + " in a container or on another host"))
 		}
 	}
 }
 
-// codeInterpreter reports a program language interpreter; database clients
-// and calculators read data, not code that can install.
-func codeInterpreter(name string) bool {
-	return isInterpreter(name) && !oneOf(name, "psql", "mysql", "sqlite3", "duckdb", "bc", "dc", "m4")
+func plainWords(values []string) []shellWord {
+	words := make([]shellWord, len(values))
+	for i, v := range values {
+		words[i] = plainWord(v)
+	}
+	return words
 }
 
-// remoteCodeFromStdin reports interpreter arguments that name no script or
-// inline code, so the interpreter reads its program from stdin.
-func remoteCodeFromStdin(args []string) bool {
-	for _, a := range args {
-		if a == "-" {
-			return true
-		}
-		if !strings.HasPrefix(a, "-") {
-			return false // a script file
-		}
-		if oneOf(a, "-c", "-e", "--eval", "-p", "--print", "-r", "-m") {
-			return false // inline code or a module
-		}
-	}
-	return true
+// codeInterpreter reports a programming language interpreter; database
+// clients read data, not code that can install.
+func codeInterpreter(name string) bool {
+	return isInterpreter(name)
 }
 
 // remoteManager checks a package-manager command that runs in a container or
 // on another host, like a local one but against the public registry.
 func (e *evaluator) remoteManager(name string, args []string) {
-	words := make([]shellWord, len(args))
-	for i, a := range args {
-		words[i] = plainWord(a)
-	}
 	r := &evaluator{remote: true, depth: e.depth}
-	r.manager(name, words, evalCtx{})
+	r.manager(name, plainWords(args), evalCtx{})
+	e.adoptRemote(r)
+}
+
+func (e *evaluator) adoptRemote(r *evaluator) {
 	if r.err != nil {
 		e.refuse(r.err.Error())
 		return
@@ -519,18 +360,13 @@ func (e *evaluator) remoteManager(name string, args []string) {
 	}
 }
 
-// remoteScript checks shell code that runs in a container or on another host.
-// Code the lexer cannot read is allowed unless it mentions an install.
+// remoteScript checks shell code that runs in a container or on another
+// host. Code the lexer cannot read is allowed unless it mentions an install
+// or downloads and runs something.
 func (e *evaluator) remoteScript(code string, stdin stdinSource) {
 	script, _, err := parseShell(code, false)
 	if err != nil {
-		// Allowed unless it mentions an install or fetches something it may
-		// run (bash <(curl ...), `curl ...`).
-		lower := strings.ToLower(code)
-		fetches := strings.Contains(lower, "curl") || strings.Contains(lower, "wget") || strings.Contains(lower, "fetch")
-		if mentionsInstallText(code) || fetches {
-			e.refuse(notUnderstood("the command for a container or another host may install or download and run something, and " + err.Error()))
-		}
+		e.unreadable(code, "the command for a container or another host: "+err.Error())
 		return
 	}
 	e.remoteCommands(script, stdin)
@@ -564,18 +400,38 @@ func (e *evaluator) remoteCommands(script *shellScript, stdin stdinSource) {
 				input = stdinSource{kind: stdinUnknown}
 			}
 		}
-		values, ok := literalWords(c.words)
+		words := c.words
+		for len(words) > 0 && commandPrefixes[words[0].raw] {
+			words = words[1:] // then, do, if, ... there
+		}
+		if len(words) == 0 {
+			continue
+		}
+		values, ok := literalWords(words)
 		if !ok {
 			// Variables and globs expand there. Code built from them (eval
-			// "$(curl ...)", sh -c "$X", python3 -c "$X") cannot be read;
-			// anything else is refused only if it plainly installs.
-			name, _, plain := programName(c.words[0])
-			if !plain || followedShells[name] || codeInterpreter(name) || oneOf(name, "eval", "source", ".") ||
-				mentionsInstallText(strings.Join(wordTexts(c.words), " ")) {
+			// "$(curl ...)", sh -c "$X") cannot be read; anything else is
+			// refused only if it plainly installs.
+			name, _, plain := programName(words[0])
+			text := strings.Join(wordTexts(words), " ")
+			if mentionsInstallText(text) || downloadsAndRuns(text) ||
+				(!plain || followedShells[name] || oneOf(name, "eval", "source", ".")) && strings.Contains(text, "$") && hasDownloadSubst(words) {
 				e.refuse(notUnderstood("a command for a container or another host runs computed code or a computed install"))
 			}
 			continue
 		}
 		e.remoteArgv(values, input)
 	}
+}
+
+// hasDownloadSubst reports a substitution that downloads something.
+func hasDownloadSubst(words []shellWord) bool {
+	for _, w := range words {
+		for _, p := range w.parts {
+			if p.kind == partSubst && downloadsAndRuns(scriptText(p.sub)+" | sh") {
+				return true
+			}
+		}
+	}
+	return false
 }

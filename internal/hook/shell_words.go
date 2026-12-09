@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"regexp"
 	"strings"
 )
 
@@ -22,13 +23,21 @@ func (l *shellLexer) word() (w shellWord) {
 	for l.err == nil && l.i < len(l.s) {
 		c, next := l.s[l.i], l.peek(1)
 		switch {
+		case (c == '<' || c == '>') && next == '(':
+			// Process substitution: the command runs, and the word is a path
+			// to its output or input.
+			l.i += 2
+			l.substDepth++
+			sub := l.script(')')
+			l.substDepth--
+			w.parts = append(w.parts, wordPart{kind: partSubst, sub: sub})
 		case strings.IndexByte(" \t\n;&|<>", c) >= 0:
 			return w
 		case c == '(' || c == ')':
-			if c == ')' && l.substDepth > 0 {
+			if c == ')' && (l.substDepth > 0 || l.groupDepth > 0) {
 				return w
 			}
-			l.fail("subshells, parentheses and zsh glob qualifiers are not supported")
+			l.fail("parentheses inside a word (zsh glob qualifiers, arrays, functions) are not supported")
 		case c == '`':
 			l.fail("backquote substitutions are not supported; use $(...)")
 		case c == '\'':
@@ -123,16 +132,22 @@ func (l *shellLexer) doubleQuote(w *shellWord) {
 	}
 }
 
-// dollar reads an expansion at l.i. Only $NAME, ${NAME}, $? and $(...) are
-// modelled; operators, flags, subscripts, arithmetic and $'...' are not.
+// paramOperatorRE matches ${NAME} with an operator whose operand has no
+// expansion of its own other than plain variables: ${X:-default}, ${X#prefix},
+// ${X/a/b}, ${#X}, ${X:+| $X}.
+var paramOperatorRE = regexp.MustCompile(`^#?[A-Za-z_][A-Za-z0-9_]*(?:(?::?[-=+?]|##?|%%?|//?|\^\^?|,,?|:[0-9]+(?::[0-9]+)?)(?:[^$` + "`" + `(){}]|\$[A-Za-z_][A-Za-z0-9_]*)*)?$|^[0-9#?@*!$-]$`)
+
+// dollar reads an expansion at l.i: $NAME, ${NAME} with simple operators,
+// special parameters, $((arithmetic)) without substitutions, and $(...).
+// zsh flags and subscripts, $'...', $"..." and $[...] are not modelled.
 func (l *shellLexer) dollar(w *shellWord, quoted bool) {
 	next := l.peek(1)
 	switch {
 	case next == '(' && l.peek(2) == '(':
-		l.fail("arithmetic expansion $((...)) is not supported")
+		l.arithmetic(w, quoted)
 	case next == '(':
-		if l.substDepth > 0 {
-			l.fail("nested command substitutions are not supported")
+		if l.substDepth > 3 {
+			l.fail("command substitutions are nested too deeply")
 			return
 		}
 		l.i += 2
@@ -142,14 +157,16 @@ func (l *shellLexer) dollar(w *shellWord, quoted bool) {
 		w.parts = append(w.parts, wordPart{kind: partSubst, sub: sub, quoted: quoted})
 	case next == '{':
 		end := strings.IndexByte(l.s[l.i:], '}')
-		if end < 0 || !identRE.MatchString(l.s[l.i+2:l.i+end]) {
-			l.fail("${...} with an operator or flag is not supported; only ${NAME}")
+		if end < 0 || !paramOperatorRE.MatchString(l.s[l.i+2:l.i+end]) {
+			l.fail("${...} with a zsh flag, nested expansion or subscript is not supported")
 			return
 		}
+		// With an operator the name is the whole expression (A#x), so it is
+		// never mistaken for the plain variable's value.
 		w.parts = append(w.parts, wordPart{kind: partParam, text: l.s[l.i+2 : l.i+end], quoted: quoted})
 		l.i += end + 1
-	case next == '?':
-		w.parts = append(w.parts, wordPart{kind: partParam, text: "?", quoted: quoted})
+	case next != 0 && strings.IndexByte("?0123456789@*#$!-", next) >= 0:
+		w.parts = append(w.parts, wordPart{kind: partParam, text: string(next), quoted: quoted})
 		l.i += 2
 	case next == '_' || next >= 'A' && next <= 'Z' || next >= 'a' && next <= 'z':
 		j := l.i + 1
@@ -157,19 +174,67 @@ func (l *shellLexer) dollar(w *shellWord, quoted bool) {
 			j++
 		}
 		if j < len(l.s) {
-			// zsh reads $name[...] as a subscript and $name:h as a modifier.
-			if c := l.s[j]; c == '[' || c == ':' && j+1 < len(l.s) && strings.IndexByte("/.~ \t\"", l.s[j+1]) < 0 {
+			// zsh reads $name[...] as a subscript and $name:h or $name:& as a
+			// modifier; modifiers are letters and &.
+			if c := l.s[j]; c == '[' || c == ':' && j+1 < len(l.s) && (isLetter(l.s[j+1]) || l.s[j+1] == '&') {
 				l.fail("zsh subscripts and modifiers after $NAME are not supported; use ${NAME}")
 				return
 			}
 		}
 		w.parts = append(w.parts, wordPart{kind: partParam, text: l.s[l.i+1 : j], quoted: quoted})
 		l.i = j
-	case next == 0 || next == ' ' || next == '\t' || next == '\n' || quoted && next == '"':
-		w.add(partLit, "$", quoted) // a lone $ is literal
+	case next == 0 || next != '\'' && next != '"' && next != '[' || quoted && next == '"':
+		w.add(partLit, "$", quoted) // a lone $ (before a space, |, / ...) is literal
 		l.i++
 	default:
 		l.fail("this $ expansion is not supported ($'...', $\"...\", $[...], special parameters); only $NAME, ${NAME}, $? and $(...)")
+	}
+}
+
+// arithmetic reads $((...)) at l.i. Its value is a number, read as unknown;
+// command substitutions inside it ($(( $(date +%s) - S ))) run, so they are
+// kept as parts of the word.
+func (l *shellLexer) arithmetic(w *shellWord, quoted bool) {
+	l.i += 3
+	depth := 0
+	var subs []wordPart
+	for l.err == nil {
+		if l.i >= len(l.s) {
+			l.fail("an arithmetic expansion is not closed")
+			return
+		}
+		c, next := l.s[l.i], l.peek(1)
+		switch {
+		case c == '$' && next == '(' && l.peek(2) != '(':
+			if l.substDepth > 3 {
+				l.fail("command substitutions are nested too deeply")
+				return
+			}
+			l.i += 2
+			l.substDepth++
+			sub := l.script(')')
+			l.substDepth--
+			subs = append(subs, wordPart{kind: partSubst, sub: sub, quoted: quoted})
+		case c == '$' && next == '(' || c == '$' && next == '{' || c == '$' && next == '[':
+			l.fail("arithmetic expansion with nested expansions or subscripts is not supported")
+		case strings.IndexByte("`[]'\"\\\n", c) >= 0:
+			l.fail("arithmetic expansion with quotes, backquotes or subscripts is not supported")
+		case c == '(':
+			depth++
+			l.i++
+		case c == ')' && depth > 0:
+			depth--
+			l.i++
+		case c == ')' && next == ')':
+			l.i += 2
+			w.parts = append(w.parts, wordPart{kind: partParam, text: "ARITHMETIC", quoted: quoted})
+			w.parts = append(w.parts, subs...)
+			return
+		case c == ')':
+			l.fail("an arithmetic expansion is not closed")
+		default:
+			l.i++
+		}
 	}
 }
 
@@ -177,7 +242,7 @@ func (l *shellLexer) dollar(w *shellWord, quoted bool) {
 func (l *shellLexer) redirect(cur *shellCommand, fd int) {
 	rest := l.s[l.i:]
 	var op string
-	for _, candidate := range []string{"<<<", "<<-", "<<", "&>>", "&>", ">>!", ">>|", ">!", ">>", ">|", ">&", "<&", "<>", "<(", ">(", "<", ">"} {
+	for _, candidate := range []string{"<<<", "<<-", "<<", "&>>", "&>", ">>!", ">>|", ">!", ">>", ">|", ">&", "<&", "<>", "<", ">"} {
 		if strings.HasPrefix(rest, candidate) {
 			op = candidate
 			break
@@ -189,9 +254,6 @@ func (l *shellLexer) redirect(cur *shellCommand, fd int) {
 		return
 	case "<>":
 		l.fail("<> redirections are not supported")
-		return
-	case "<(", ">(":
-		l.fail("process substitution is not supported")
 		return
 	}
 	if fd >= 0 && (op == "&>" || op == "&>>") {
@@ -275,8 +337,11 @@ func (l *shellLexer) readHeredocs() {
 			return
 		}
 		*h.body = body.String()
-		if !h.quoted && strings.ContainsAny(*h.body, "$`\\") {
-			l.fail("an unquoted heredoc expands $, ` and \\; quote its delimiter (<<'EOF')")
+		// An unquoted heredoc expands $NAME (data) but also runs $(...) and
+		// backquotes, which are not followed there.
+		if !h.quoted && (strings.Contains(*h.body, "$(") || strings.Contains(*h.body, "`") || strings.Contains(*h.body, "${(") ||
+			strings.Contains(*h.body, "$[") || strings.Contains(*h.body, "\\\n")) {
+			l.fail("an unquoted heredoc runs $(...) or backquotes; quote its delimiter (<<'EOF')")
 			return
 		}
 	}

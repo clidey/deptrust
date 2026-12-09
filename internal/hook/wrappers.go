@@ -4,32 +4,44 @@ import (
 	"strings"
 )
 
-// wrapper follows env, nice, timeout, stdbuf, xargs and find -exec into the
-// command they run, which is then checked like any other.
-func (e *evaluator) wrapper(name string, _ []assignment, args []shellWord, ctx evalCtx) {
+// wrapper follows env, nice, timeout, stdbuf, sudo, doas, xargs and find
+// -exec into the command they run, which is then checked like any other. An
+// option the hook does not know may hide the command, so it is refused only
+// when the rest mentions an install.
+func (e *evaluator) wrapper(name string, args []shellWord, ctx evalCtx) {
+	unknown := func(option string) {
+		if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+			e.refuse(runnerReason(name + " " + option))
+		}
+	}
 	var assigns []assignment
 	i := 0
-	option := func() (string, bool) {
-		if i >= len(args) {
-			return "", false
-		}
-		t, ok := args[i].literal()
-		if !ok {
-			e.refuse(computedReason)
-			return "", false
-		}
-		return t, true
+	// A computed word where an option or the command may go is taken as the
+	// command, which simple then refuses as a computed program name.
+	literal := func() (string, bool) {
+		return args[i].literal()
 	}
 	switch name {
+	case "xargs":
+		e.xargs(args, ctx)
+		return
+	case "find":
+		e.find(args, ctx)
+		return
 	case "env":
 		for ; i < len(args); i++ {
-			t, ok := option()
-			if !ok {
-				return
-			}
 			if a, isAssign := assignmentWord(args[i]); isAssign {
 				assigns = append(assigns, a)
+				e.noteAssignment(a.name)
+				if mentionsInstallText(a.value.text()) {
+					e.refuse(notUnderstood("the variable " + a.name + " holds an install command"))
+					return
+				}
 				continue
+			}
+			t, ok := literal()
+			if !ok {
+				goto run
 			}
 			switch {
 			case oneOf(t, "-i", "-", "--ignore-environment", "-0", "--null"):
@@ -40,100 +52,60 @@ func (e *evaluator) wrapper(name string, _ []assignment, args []shellWord, ctx e
 				i++
 				goto run
 			case strings.HasPrefix(t, "-"):
-				e.refuse(runnerReason("env " + t)) // -S splits a string into a command, -C changes directory
+				unknown(t) // -S splits a string into a command
 				return
 			default:
 				goto run
 			}
 		}
-	case "nice":
+	case "nice", "timeout", "gtimeout", "stdbuf", "sudo", "doas":
+		valued := map[string]map[string]bool{
+			"nice":     set("-n", "--adjustment"),
+			"timeout":  set("-s", "--signal", "-k", "--kill-after"),
+			"gtimeout": set("-s", "--signal", "-k", "--kill-after"),
+			"stdbuf":   set("-i", "-o", "-e", "--input", "--output", "--error"),
+			"sudo":     set("-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"),
+			"doas":     set("-u", "-C"),
+		}[name]
 		for ; i < len(args); i++ {
-			t, ok := option()
-			if !ok {
-				return
+			if a, isAssign := assignmentWord(args[i]); isAssign && oneOf(name, "sudo", "doas") {
+				assigns = append(assigns, a) // sudo VAR=value command
+				e.noteAssignment(a.name)
+				continue
 			}
+			t, ok := literal()
+			if !ok {
+				goto run
+			}
+			option, _, hasValue := strings.Cut(t, "=")
 			switch {
-			case t == "-n" && i+1 < len(args):
-				i++
-			case strings.HasPrefix(t, "-n") && isDigits(strings.TrimPrefix(strings.TrimPrefix(t, "-n"), "-")),
-				len(t) > 1 && t[0] == '-' && isDigits(t[1:]),
-				strings.HasPrefix(t, "--adj") && strings.Contains(t, "="):
 			case t == "--":
 				i++
 				goto run
-			case strings.HasPrefix(t, "-"):
-				e.refuse(runnerReason("nice " + t))
-				return
-			default:
-				goto run
-			}
-		}
-	case "timeout", "gtimeout":
-		for ; i < len(args); i++ {
-			t, ok := option()
-			if !ok {
-				return
-			}
-			switch {
-			case oneOf(t, "-s", "--signal", "-k", "--kill-after") && i+1 < len(args):
+			case valued[option] && !hasValue:
 				i++
-			case oneOf(t, "--preserve-status", "--foreground", "-v", "--verbose", "-f", "-p") || strings.HasPrefix(t, "--signal=") || strings.HasPrefix(t, "--kill-after="):
 			case strings.HasPrefix(t, "-"):
-				e.refuse(runnerReason(name))
-				return
-			default:
+				if name == "sudo" && oneOf(t, "-s", "--shell", "-i", "--login") {
+					unknown(t) // runs the rest through a shell
+					return
+				}
+			case oneOf(name, "timeout", "gtimeout"):
 				i++ // the duration
 				goto run
+			default:
+				goto run
 			}
 		}
-	case "stdbuf":
-		for ; i < len(args); i++ {
-			t, ok := option()
-			if !ok {
-				return
-			}
-			if oneOf(t, "-i", "-o", "-e") && i+1 < len(args) {
-				i++
-				continue
-			}
-			if len(t) > 2 && t[0] == '-' && strings.IndexByte("ioe", t[1]) >= 0 {
-				continue
-			}
-			if strings.HasPrefix(t, "-") {
-				e.refuse(runnerReason(name))
-				return
-			}
-			break
-		}
-	case "xargs":
-		e.xargs(args, ctx)
-		return
-	case "find":
-		e.find(args, ctx)
-		return
 	}
 run:
-	if e.failed() {
+	if e.failed() || i >= len(args) {
 		return
 	}
-	if i >= len(args) {
-		return
-	}
-	e.wrapped(name, assigns, args[i:], evalCtx{dir: ctx.dir, stdin: ctx.stdin})
+	e.simple(assigns, args[i:], evalCtx{dir: ctx.dir, stdin: ctx.stdin})
 }
 
-// wrapped runs the command a wrapper executes. It runs as a program, so shell
-// builtins and keywords do not apply.
-func (e *evaluator) wrapped(wrapper string, assigns []assignment, words []shellWord, ctx evalCtx) {
-	if name, _, ok := programName(words[0]); ok && (shellBuiltins[name] || codeBuiltins[name] || reservedWords[name]) && !dataBuiltins[name] {
-		e.refuse(runnerReason(wrapper + " " + name))
-		return
-	}
-	e.simple(assigns, words, ctx)
-}
-
-var xargsFlags = set("-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose", "-x", "--exit")
-var xargsValued = set("-n", "--max-args", "-L", "--max-lines", "-P", "--max-procs", "-s", "--max-chars", "-d", "--delimiter", "-E", "-I", "-i")
+var xargsFlags = set("-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose", "-x", "--exit", "-o", "--open-tty", "-p", "--interactive")
+var xargsValued = set("-n", "--max-args", "-L", "--max-lines", "-P", "--max-procs", "-s", "--max-chars", "-d", "--delimiter", "-E", "-I", "-i", "-a", "--arg-file")
 
 // xargs runs a command with words read from stdin added, so the command sees
 // arguments the hook cannot know.
@@ -143,10 +115,12 @@ func (e *evaluator) xargs(args []shellWord, ctx evalCtx) {
 	for ; i < len(args); i++ {
 		t, ok := args[i].literal()
 		if !ok {
-			e.refuse(computedReason)
-			return
+			if !strings.HasPrefix(args[i].raw, "-") {
+				goto command // a computed command
+			}
+			t = args[i].raw // -I{} is read as a brace word
 		}
-		option, value, hasValue := strings.Cut(t, "=")
+		option, _, hasValue := strings.Cut(t, "=")
 		switch {
 		case xargsFlags[t]:
 		case xargsValued[option] && hasValue:
@@ -163,12 +137,13 @@ func (e *evaluator) xargs(args []shellWord, ctx evalCtx) {
 			i++
 			goto command
 		case strings.HasPrefix(t, "-"):
-			e.refuse(runnerReason("xargs " + t))
+			if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+				e.refuse(runnerReason("xargs " + t))
+			}
 			return
 		default:
 			goto command
 		}
-		_ = value
 	}
 command:
 	words := []shellWord{plainWord("echo")}
@@ -176,7 +151,7 @@ command:
 		words = nil
 		for _, w := range args[i:] {
 			if replace != "" && strings.Contains(w.raw, replace) {
-				w = computedWord()
+				w = replacedWord(w, replace)
 			}
 			words = append(words, w)
 		}
@@ -184,88 +159,82 @@ command:
 	if replace == "" {
 		words = append(words, computedWord())
 	}
-	e.wrapped("xargs", nil, words, evalCtx{dir: ctx.dir, stdin: stdinSource{kind: stdinNull}})
+	e.simple(nil, words, evalCtx{dir: ctx.dir, stdin: stdinSource{kind: stdinNull}})
 }
 
-// Find primaries that take one value. Those that write it (-fprint, -fls,
-// -fprintf) are refused.
-var findValuePrimaries = set("-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex",
-	"-regextype", "-lname", "-ilname", "-newer", "-anewer", "-cnewer", "-user", "-group", "-uid", "-gid", "-type",
-	"-xtype", "-size", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-perm", "-maxdepth", "-mindepth",
-	"-samefile", "-links", "-inum", "-fstype", "-context", "-used", "-flags", "-printf", "-Btime", "-Bmin", "-Bnewer")
+// replacedWord returns w with each xargs -I replace string in its literal text
+// read as a variable holding the input line, so sh -c 'echo "== {}"; cat {}'
+// is read as code with variables, and a word that is only {} as computed.
+func replacedWord(w shellWord, replace string) shellWord {
+	if w.raw == replace {
+		return computedWord()
+	}
+	out := w
+	out.parts = nil
+	for _, p := range w.parts {
+		if p.kind != partLit || !strings.Contains(p.text, replace) {
+			out.parts = append(out.parts, p)
+			continue
+		}
+		for k, piece := range strings.Split(p.text, replace) {
+			if k > 0 {
+				out.parts = append(out.parts, wordPart{kind: partParam, text: "XARGS_INPUT", quoted: p.quoted})
+			}
+			if piece != "" {
+				out.parts = append(out.parts, wordPart{kind: partLit, text: piece, quoted: p.quoted})
+			}
+		}
+	}
+	return out
+}
 
-var findWritePrimaries = set("-fprint", "-fprint0", "-fprintf", "-fls")
-
-// find walks the expression from left to right: a primary that takes a value
-// consumes the next word, -exec, -execdir, -ok and -okdir consume the command
-// up to ; or {} +, which is followed with {} as an unknown argument, and any
-// primary not listed is refused.
+// find follows -exec, -execdir, -ok and -okdir into the command they run,
+// with {} as an unknown argument. A computed word could be one of them, so it
+// is refused when the expression mentions an install.
 func (e *evaluator) find(args []shellWord, ctx evalCtx) {
 	for i := 0; i < len(args); i++ {
 		t, ok := args[i].literal()
 		if !ok {
-			// A computed word outside a value could be a primary such as -exec.
-			e.refuse(computedReason)
-			return
+			if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+				e.refuse(runnerReason("find"))
+				return
+			}
+			continue
 		}
-		switch {
-		case findWritePrimaries[t]:
-			e.refuse(plantReason)
-			return
-		case findValuePrimaries[t] || strings.HasPrefix(t, "-newer"):
-			if i+1 >= len(args) {
-				e.refuse(notUnderstood("find " + t + " needs a value"))
-				return
+		if !oneOf(t, "-exec", "-execdir", "-ok", "-okdir") {
+			continue
+		}
+		// The command ends at ; or at + right after {}.
+		end := -1
+		var words []shellWord
+		previous := ""
+		for j := i + 1; j < len(args); j++ {
+			v, ok := args[j].literal()
+			if ok && (v == ";" || v == "+" && previous == "{}" && len(words) > 1) {
+				end = j
+				break
 			}
-			i++
-			// A glob would expand into more words, which find reads as
-			// primaries; a substitution's output is unknown.
-			if value := args[i]; value.glob || value.hasSubst() {
-				e.refuse(computedReason)
-				return
+			w := args[j]
+			if !ok || strings.Contains(v, "{}") {
+				w = computedWord()
 			}
-		case oneOf(t, "-exec", "-execdir", "-ok", "-okdir"):
-			// The command ends at ; or at + right after {}, judged by the
-			// values the shell passes, so every word must be literal.
-			end := -1
-			var words []shellWord
-			previous := ""
-			for j := i + 1; j < len(args); j++ {
-				v, ok := args[j].literal()
-				if !ok {
-					e.refuse(computedReason)
-					return
-				}
-				if v == ";" || v == "+" && previous == "{}" && len(words) > 1 {
-					end = j
-					break
-				}
-				w := args[j]
-				if strings.Contains(v, "{}") {
-					w = computedWord()
-				}
-				words = append(words, w)
-				previous = v
-			}
-			if end < 0 || len(words) == 0 {
+			words = append(words, w)
+			previous = v
+		}
+		if end < 0 || len(words) == 0 {
+			if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
 				e.refuse(runnerReason("find " + t))
-				return
 			}
-			dir := ctx.dir
-			if oneOf(t, "-execdir", "-okdir") {
-				dir = dirState{}
-			}
-			e.wrapped("find", nil, words, evalCtx{dir: dir, stdin: stdinSource{kind: stdinNull}})
-			if e.failed() {
-				return
-			}
-			i = end
-		case findPrimaries[t]:
-		case strings.HasPrefix(t, "-") || oneOf(t, "!", "(", ")", ","):
-			// -fprint, -fls and other primaries write files or run programs.
-			e.refuse(notUnderstood("find " + t + " is not a primary the hook allows"))
 			return
 		}
-		// Anything else is a starting path.
+		dir := ctx.dir
+		if oneOf(t, "-execdir", "-okdir") {
+			dir = dirState{}
+		}
+		e.simple(nil, words, evalCtx{dir: dir, stdin: stdinSource{kind: stdinNull}})
+		if e.failed() {
+			return
+		}
+		i = end
 	}
 }

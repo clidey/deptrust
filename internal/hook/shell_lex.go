@@ -63,7 +63,8 @@ type shellCommand struct {
 	words   []shellWord
 	redirs  []redirect
 	loop    *forLoop
-	op      string // operator after this command: && || ; | or ""
+	group   *shellScript // ( ... ): commands run in a subshell
+	op      string       // operator after this command: && || ; | & or ""
 }
 
 type shellScript struct {
@@ -84,6 +85,7 @@ type shellLexer struct {
 	err         error
 	pending     []pendingHeredoc
 	substDepth  int
+	groupDepth  int
 	loopDepth   int
 	hashLiteral bool // read # as an ordinary character, not a comment
 	comment     bool // the input has a # comment
@@ -94,10 +96,9 @@ const maxShellInput = 64 * 1024
 var identRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var heredocDelimRE = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*|'[A-Za-z_][A-Za-z0-9_]*'|"[A-Za-z_][A-Za-z0-9_]*")$`)
 
-// reservedWords start compound commands or modify the next one. Only for is
-// modelled; time is handled by the evaluator.
-var reservedWords = set("if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
-	"function", "select", "coproc", "repeat", "foreach", "end", "{", "}", "[[", "]]", "!", "nocorrect", "noglob", "-")
+// functionDefRE matches the start of a function definition, name() {, up to
+// the brace.
+var functionDefRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\(\)[ \t]*\{`)
 
 // parseShell returns the commands in s, or an error naming the first thing
 // the lexer does not model.
@@ -180,7 +181,7 @@ func (l *shellLexer) script(end byte) *shellScript {
 			l.i++
 			if started {
 				flush("")
-			} else if len(sc.commands) > 0 && sc.commands[len(sc.commands)-1].op != ";" {
+			} else if len(sc.commands) > 0 && !oneOf(sc.commands[len(sc.commands)-1].op, ";", "&") {
 				l.fail("an operator has no command after it")
 			}
 			return sc
@@ -198,7 +199,8 @@ func (l *shellLexer) script(end byte) *shellScript {
 			l.i += 2
 			flush("||")
 		case c == '|' && next == '&':
-			l.fail("|& is not supported")
+			l.i += 2
+			flush("|") // |& also pipes stderr
 		case c == '|':
 			l.i++
 			flush("|")
@@ -206,22 +208,41 @@ func (l *shellLexer) script(end byte) *shellScript {
 			l.redirect(&cur, -1)
 			started = true
 		case c == '&':
-			l.fail("background jobs (&) are not supported")
+			l.i++
+			flush("&") // runs in the background
+		case c == '(' && next != '(' && !started:
+			// A subshell: its commands run, and its cd stays inside.
+			l.i++
+			l.groupDepth++
+			cur.group = l.script(')')
+			l.groupDepth--
+			started = true
+			if l.err == nil && !l.atOperatorOrRedirect() {
+				l.fail("a subshell may only be followed by an operator or a redirection")
+			}
 		case c == '(' || c == ')':
-			l.fail("subshells and parentheses are not supported")
-		case c == '<' || c == '>':
+			l.fail("parentheses outside a subshell (functions, arithmetic, case) are not supported")
+		case (c == '<' || c == '>') && next != '(':
 			l.redirect(&cur, -1)
 			started = true
-		default:
+		default: // words, and <(...) process substitutions
 			if !started && end == 'd' && l.atWord("done") {
 				l.i += len("done")
 				return sc
+			}
+			if !started {
+				if m := functionDefRE.FindString(l.s[l.i:]); m != "" {
+					// name() { ...; }: the body is read as a { } group, as
+					// if it ran where it is defined.
+					l.i += len(m) - 1
+					continue
+				}
 			}
 			if !started && l.atWord("for") {
 				l.i += len("for")
 				cur.loop = l.forLoop()
 				started = true
-				if l.err == nil && !l.atOperatorOrEnd() {
+				if l.err == nil && !l.atOperatorOrRedirect() {
 					l.fail("a for loop may only be followed by an operator")
 				}
 				continue
@@ -265,10 +286,17 @@ func (l *shellLexer) script(end byte) *shellScript {
 	}
 	if started {
 		flush("")
-	} else if n := len(sc.commands); n > 0 && sc.commands[n-1].op != ";" {
+	} else if n := len(sc.commands); n > 0 && !oneOf(sc.commands[n-1].op, ";", "&") {
 		l.fail("an operator has no command after it")
 	}
 	return sc
+}
+
+func (l *shellLexer) atOperatorOrRedirect() bool {
+	for l.i < len(l.s) && (l.s[l.i] == ' ' || l.s[l.i] == '\t') {
+		l.i++
+	}
+	return l.i == len(l.s) || strings.IndexByte("\n;&|)<>", l.s[l.i]) >= 0
 }
 
 // atWord reports whether the input continues with the unquoted word w.
@@ -278,13 +306,6 @@ func (l *shellLexer) atWord(w string) bool {
 	}
 	j := l.i + len(w)
 	return j == len(l.s) || strings.IndexByte(" \t\n;&|<>()", l.s[j]) >= 0
-}
-
-func (l *shellLexer) atOperatorOrEnd() bool {
-	for l.i < len(l.s) && (l.s[l.i] == ' ' || l.s[l.i] == '\t') {
-		l.i++
-	}
-	return l.i == len(l.s) || strings.IndexByte("\n;&|)", l.s[l.i]) >= 0
 }
 
 // forLoop reads `NAME in WORDS; do COMMANDS; done` after the for keyword.
@@ -341,7 +362,7 @@ func (l *shellLexer) forLoop() *forLoop {
 	if l.err == nil && len(loop.body.commands) == 0 {
 		l.fail("a for loop has an empty body")
 	}
-	if n := len(loop.body.commands); l.err == nil && loop.body.commands[n-1].op != ";" {
+	if n := len(loop.body.commands); l.err == nil && !oneOf(loop.body.commands[n-1].op, ";", "&") {
 		l.fail("done must follow a complete command")
 	}
 	return loop
@@ -367,6 +388,8 @@ func assignmentWord(w shellWord) (assignment, bool) {
 	value.parts = append(value.parts, w.parts[1:]...)
 	return assignment{name: name, value: value}, true
 }
+
+func isLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 
 func isDigits(s string) bool {
 	if s == "" {

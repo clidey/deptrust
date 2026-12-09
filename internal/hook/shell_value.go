@@ -42,9 +42,6 @@ func (w shellWord) hasSubst() bool {
 
 // paramOnly reports a word whose only expansions are plain parameters: data
 // for a program that cannot run its arguments.
-func (w shellWord) paramOnly() bool {
-	return !w.glob && !w.hasSubst()
-}
 
 // path returns a literal word as a file path, with a leading ~ expanded.
 func (w shellWord) path() (string, bool) {
@@ -117,6 +114,32 @@ func wordTexts(words []shellWord) []string {
 	out := make([]string, len(words))
 	for i, w := range words {
 		out[i] = w.text()
+	}
+	return out
+}
+
+func plainWord(t string) shellWord {
+	return shellWord{parts: []wordPart{{kind: partLit, text: t}}, raw: t}
+}
+
+// computedWord stands for an argument whose value the hook cannot know, such
+// as the words xargs adds or find's {}.
+func computedWord() shellWord {
+	return shellWord{parts: []wordPart{{kind: partParam, text: "ARGS"}}, raw: "$ARGS"}
+}
+
+// positionals returns the values that are not options; after -- all are.
+func positionals(values []string) []string {
+	var out []string
+	dashdash := false
+	for _, v := range values {
+		if v == "--" && !dashdash {
+			dashdash = true
+			continue
+		}
+		if dashdash || !strings.HasPrefix(v, "-") || v == "-" {
+			out = append(out, v)
+		}
 	}
 	return out
 }

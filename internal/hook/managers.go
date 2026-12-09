@@ -1,8 +1,6 @@
 package hook
 
 import (
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -78,10 +76,26 @@ func (e *evaluator) manager(name string, args []shellWord, ctx evalCtx) {
 			return
 		}
 	}
-	values, ok := literalWords(args)
-	if !ok {
-		m.refuse()
-		return
+	// A computed argument stands in as a value no package name or option
+	// matches: an install of it is refused, while a build's computed flag
+	// (go build -ldflags "$(git describe)") is not about dependencies. A
+	// computed subcommand could be any of them, so it is refused.
+	values := make([]string, len(args))
+	for i, w := range args {
+		v, ok := w.path()
+		if !ok {
+			v = computedValue
+			// The subcommand, or the word after one that takes a sub-verb
+			// (yarn global {add,x}, npm pkg $X), could be an install verb.
+			before := positionals(values[:i])
+			subVerb := len(before) == 1 && oneOf(before[0], "global", "config", "c", "set", "pkg", "cache", "env", "plugin",
+				"tool", "mod", "work", "pip", "policies", "workload", "package", "new", "pm", "self", "x", "exec", "dlx")
+			if !strings.HasPrefix(w.raw, "-") && (len(before) == 0 || subVerb) {
+				m.refuse()
+				return
+			}
+		}
+		values[i] = v
 	}
 	switch name {
 	case "npm", "pnpm", "yarn", "bun":
@@ -130,6 +144,11 @@ func (m *managerArgs) node(values []string) {
 			}
 		case oneOf(v, "-s", "--silent", "-q", "--quiet", "-r", "--recursive", "-w", "--workspace-root", "-g", "--global", "-y", "--yes", "--prefer-offline", "--offline", "--frozen-lockfile", "--ignore-scripts", "--prod", "-P", "--production", "--no-optional", "--no-audit", "--no-fund", "--no-dev", "--immutable", "--prefer-frozen-lockfile"):
 			lead = append(lead, v)
+		case m.name == "pnpm" && option == "--pm-on-fail" && oneOf(value, "ignore", "warn", "error"),
+			m.name == "pnpm" && hasValue && oneOf(option, "--loglevel", "--reporter", "--workspace-concurrency"),
+			oneOf(v, "--color", "--no-color", "--stream", "--parallel", "--aggregate-output", "--if-present"):
+			// Output options, and a packageManager mismatch that is not
+			// resolved by downloading another pnpm; they change no dependency.
 		case oneOf(v, "-v", "--version", "-h", "--help") && len(values) == 1:
 			return
 		case m.name == "bun" && oneOf(option, "-e", "--eval", "-p", "--print"):
@@ -205,33 +224,68 @@ func (m *managerArgs) nodeVerb(verb string, lead, rest []string) {
 		m.add("npm", "pnpm", version)
 	case m.name == "yarn" && verb == "set" && len(rest) >= 2 && rest[0] == "version", m.name == "yarn" && verb == "policies" && len(rest) >= 2 && rest[0] == "set-version":
 		m.yarnVersion(rest[1:])
-	case oneOf(verb, "run", "run-script", "rum", "urn", "test", "t", "tst"):
-		script := "test"
-		if oneOf(verb, "run", "run-script", "rum", "urn") {
-			if len(rest) == 0 {
-				return // lists scripts
-			}
-			script = rest[0]
+	case oneOf(verb, "config", "c") && len(rest) > 0 && oneOf(rest[0], "set", "delete", "rm", "edit", "fix") ||
+		verb == "set" && m.name != "yarn":
+		// A registry, before, tag or resolution setting changes what later
+		// installs resolve to; other settings are not about dependencies.
+		if oneOf(verb, "config", "c") && rest[0] == "edit" || resolutionSetting(rest) {
+			m.refuseWhy(registrySettingReason(m.name + " " + verb))
 		}
-		m.runScript(script)
-	case oneOf(verb, "config", "c", "set", "get", "pkg", "link", "ln", "audit", "rebuild", "rb", "env", "setup", "patch",
-		"patch-commit", "approve-builds", "cache", "publish", "unpublish", "deprecate", "dist-tag", "access", "owner",
-		"team", "token", "login", "logout", "adduser", "edit", "docs", "home", "repo", "bugs", "issues", "start",
-		"restart", "stop", "plugin", "dlx", "policies", "set", "global", "upgrade-interactive", "constraints", "npm",
-		"workspaces", "workspace", "stage", "patch-remove", "deploy", "fetch", "inject", "trust", "sbom"):
-		if verb == "audit" && len(rest) == 0 || verb == "config" && len(rest) > 0 && oneOf(rest[0], "get", "list", "ls") ||
-			verb == "get" || verb == "cache" && len(rest) > 0 && oneOf(rest[0], "ls", "list", "verify", "clean", "dir") ||
-			verb == "sbom" {
-			return
-		}
-		m.refuseWhy(runnerReason(m.name + " " + verb))
-	case nodeReadVerbs[verb]:
-	case m.name != "npm":
-		// pnpm, yarn and bun run a package.json script of any other name.
-		m.runScript(verb)
-	default:
-		m.refuseWhy(runnerReason(m.name + " " + verb))
+	case verb == "pkg" && len(positionals(rest)) > 0 && oneOf(positionals(rest)[0], "set", "delete", "fix"):
+		m.cannotCheck(m.name + " pkg " + positionals(rest)[0]) // pins dependencies in package.json
+	case oneOf(verb, "link", "ln"):
+		m.cannotCheck(m.name + " link") // installs a local or globally linked package
+	case verb == "audit" && (len(rest) > 0 && rest[0] == "fix" || oneOf("--fix", rest...)):
+		m.cannotCheck(m.name + " audit fix") // updates dependencies to versions it chooses
+	case m.name == "pnpm" && verb == "env" && len(rest) > 0 && oneOf(rest[0], "use", "add", "install"):
+		m.cannotCheck("pnpm env " + rest[0]) // downloads a Node.js release
+	case verb == "cache" && len(rest) > 0 && rest[0] == "add":
+		m.cannotCheck(m.name + " cache add")
+	case m.name == "yarn" && verb == "plugin" && len(rest) > 0 && oneOf(rest[0], "import", "add"):
+		m.cannotCheck("yarn plugin " + rest[0]) // downloads and runs a plugin
+	case m.name == "yarn" && verb == "global" && len(rest) > 0 && rest[0] == "add":
+		m.nodeInstall(rest[1:])
+	case verb == "upgrade-interactive" || verb == "constraints" && oneOf("--fix", rest...):
+		m.cannotCheck(m.name + " " + verb) // chooses versions interactively or rewrites them
+	case m.name == "npm" && !nodeReadVerbs[verb] && laterInstallVerb(rest):
+		// An unknown subcommand followed by an install verb (npm frobnicate
+		// install-deps x): an option may hide the real subcommand.
+		m.refuse()
 	}
+	// Anything else (run, test, scripts, publish, start, ...) is not about
+	// adding or updating dependencies.
+}
+
+// resolutionSetting reports config arguments that set a registry or how
+// versions resolve.
+func resolutionSetting(args []string) bool {
+	for _, a := range args {
+		lower := strings.ToLower(a)
+		for _, key := range []string{"registry", "before", "tag", "resolution", "strict-ssl", "cafile", "npmregistryserver", "npmscopes", "min-release-age"} {
+			if strings.Contains(lower, key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func registrySettingReason(what string) string {
+	return "deptrust refuses " + what + " of a registry or version-resolution setting: later installs would resolve from somewhere it does not check. Ask the user to change it, or check the package with explicit source_context"
+}
+
+func laterInstallVerb(args []string) bool {
+	for _, a := range args {
+		for _, verb := range []string{"install", "isntall", "add-", "update", "upgrade"} {
+			if strings.HasPrefix(a, verb) {
+				return true
+			}
+		}
+		if oneOf(a, "add", "i") {
+			return true
+		}
+	}
+	return false
 }
 
 // Options of an install from the lockfile or manifest that do not choose
@@ -241,6 +295,7 @@ var lockfileInstallOptions = set("--frozen-lockfile", "--prefer-frozen-lockfile"
 	"--no-fund", "--no-dev", "-q", "--quiet", "--frozen", "--locked", "--check-files", "--pure-lockfile")
 
 func (m *managerArgs) lockfileInstall(options []string) {
+	m.e.installs = true
 	if m.e.remote {
 		return // the container's or host's own lockfile
 	}
@@ -249,9 +304,6 @@ func (m *managerArgs) lockfileInstall(options []string) {
 			m.refuse()
 			return
 		}
-	}
-	if m.e.wroteCode {
-		m.refuseWhy(plantReason)
 	}
 }
 
@@ -362,15 +414,13 @@ func (m *managerArgs) follow(bin string, args []string) {
 	m.e.simple(nil, words, evalCtx{dir: m.dir, stdin: m.ctx.stdin})
 }
 
-// localExec allows pnpm exec and yarn exec only for a program installed in
-// the project's node_modules/.bin.
+// localExec follows pnpm exec and yarn exec, which run a program installed in
+// the project, into the command they run.
 func (m *managerArgs) localExec(values []string) {
-	if len(values) == 0 || strings.HasPrefix(values[0], "-") || !m.dir.known || !packageNameRE.MatchString(values[0]) {
-		m.refuse()
-		return
+	for len(values) > 0 && strings.HasPrefix(values[0], "-") {
+		values = values[1:]
 	}
-	if _, err := os.Stat(filepath.Join(m.dir.path, "node_modules", ".bin", values[0])); err != nil {
-		m.refuseWhy(runnerReason(m.name + " exec"))
+	if len(values) == 0 || !packageNameRE.MatchString(values[0]) {
 		return
 	}
 	m.follow(values[0], values[1:])
@@ -381,8 +431,7 @@ func (m *managerArgs) localExec(values []string) {
 func (m *managerArgs) create(verb string, rest []string) {
 	pos := positionals(rest)
 	if len(pos) == 0 {
-		m.refuseWhy(plantReason) // writes package.json
-		return
+		return // writes a new package.json
 	}
 	spec := pos[0]
 	name, version := splitAtVersion(spec)
@@ -411,24 +460,6 @@ func (m *managerArgs) yarnVersion(rest []string) {
 		m.add("npm", "yarn", rest[0])
 	} else {
 		m.add("npm", "@yarnpkg/cli-dist", rest[0])
-	}
-}
-
-// runScript allows a package.json script only for build and test names.
-func (m *managerArgs) runScript(script string) {
-	if m.e.remote {
-		return // a script in a container or on another host
-	}
-	if m.e.trustedScript(m.dir, script) {
-		m.e.trustRuns++
-		return // package.json is tracked unchanged by git
-	}
-	if !buildTarget(script) {
-		m.refuseWhy(notUnderstood(m.name + " runs the package.json script " + script + ", which may install packages; only build, test, lint, check, fmt and similar scripts are allowed"))
-		return
-	}
-	if m.e.wroteCode {
-		m.refuseWhy(plantReason)
 	}
 }
 
@@ -472,6 +503,9 @@ func simplePackageName(ecosystem, name string) bool {
 		return packageNameRE.MatchString(name)
 	}
 }
+
+// computedValue stands for an argument whose value the hook cannot know.
+const computedValue = "$computed"
 
 // emptyVersion marks a separator with nothing after it (requests==, pkg@,
 // vendor/pkg:), which is refused rather than read as the latest release.

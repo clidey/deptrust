@@ -6,24 +6,25 @@ import (
 	"strings"
 )
 
+func versionOnly(values []string) bool {
+	return len(values) == 1 && oneOf(values[0], "--version", "-V", "-v", "--help", "-h", "-version")
+}
+
 func (m *managerArgs) dotnet(values []string) {
 	if m.name == "nuget" {
 		if len(values) >= 2 && values[0] == "install" {
-			m.nugetOptions(values[1:], set("-Version"), set("-NonInteractive"))
-			return
+			m.nugetOptions(values[1:], set("-Version", "-OutputDirectory"), set("-NonInteractive"))
+		} else if len(values) >= 2 && values[0] == "sources" && oneOf(values[1], "add", "update", "enable") {
+			m.refuseWhy(registrySettingReason("nuget sources " + values[1]))
 		}
-		if versionOnly(values) || len(values) > 0 && oneOf(values[0], "help", "list", "locals") {
-			return
-		}
-		m.refuseWhy(runnerReason("nuget"))
 		return
 	}
-	if len(values) == 0 || versionOnly(values) || oneOf(values[0], "--info", "--list-sdks", "--list-runtimes") {
+	if len(values) == 0 {
 		return
 	}
 	verb, rest := values[0], values[1:]
 	switch verb {
-	case "add", "remove":
+	case "add":
 		// dotnet add [PROJECT] package NAME ... | reference PATH ...
 		at := -1
 		for k, t := range rest {
@@ -39,16 +40,12 @@ func (m *managerArgs) dotnet(values []string) {
 		if at == 1 {
 			m.projectDir(rest[0])
 		}
-		if rest[at] == "reference" || verb == "remove" {
+		if rest[at] == "reference" {
 			return
 		}
 		m.nugetOptions(rest[at+1:], set("--version", "-v", "--framework", "-f"), set("--no-restore", "-n", "--interactive"))
 	case "package":
-		if len(rest) == 0 {
-			return
-		}
-		switch rest[0] {
-		case "add":
+		if len(rest) > 0 && rest[0] == "add" {
 			args := rest[1:]
 			for k := 0; k+1 < len(args); k++ {
 				if args[k] == "--project" {
@@ -58,20 +55,10 @@ func (m *managerArgs) dotnet(values []string) {
 				}
 			}
 			m.nugetOptions(args, set("--version", "-v", "--framework", "-f"), set("--no-restore", "-n", "--interactive"))
-		case "remove", "list", "search":
-		default:
-			m.refuseWhy(runnerReason("dotnet package " + rest[0]))
 		}
 	case "tool":
-		if len(rest) == 0 {
-			return
-		}
-		switch rest[0] {
-		case "install", "update":
+		if len(rest) > 0 && oneOf(rest[0], "install", "update") {
 			m.nugetOptions(rest[1:], set("--version", "--framework", "-f"), set("-g", "--global", "--local", "--create-manifest-if-needed", "--allow-downgrade"))
-		case "restore", "list", "search", "uninstall":
-		default:
-			m.refuseWhy(runnerReason("dotnet tool " + rest[0])) // run executes a tool
 		}
 	case "new":
 		if len(rest) > 0 && rest[0] == "install" {
@@ -83,24 +70,19 @@ func (m *managerArgs) dotnet(values []string) {
 				name, version, _ := strings.Cut(t, "::")
 				m.add("nuget", name, version)
 			}
-			return
-		}
-		if len(rest) > 0 && oneOf(rest[0], "update") {
+		} else if len(rest) > 0 && rest[0] == "update" {
 			m.cannotCheck("dotnet new update")
 		}
-	case "restore", "build", "test", "format", "clean", "publish", "pack", "list", "sln", "help", "msbuild", "run":
-		if m.e.wroteCode && verb != "list" {
-			m.refuseWhy(plantReason)
+	case "workload":
+		if len(rest) > 0 && oneOf(rest[0], "install", "update", "restore", "repair") {
+			m.cannotCheck("dotnet workload " + rest[0])
 		}
 	case "nuget":
-		listsLocals := len(rest) > 0 && rest[0] == "locals" && strings.Contains(strings.Join(rest, " "), "--list")
-		if len(rest) > 0 && oneOf(rest[0], "list", "why", "verify") || listsLocals {
-			return
+		if len(rest) > 1 && oneOf(rest[0], "add", "update", "enable") && rest[1] == "source" {
+			m.refuseWhy(registrySettingReason("dotnet nuget " + rest[0] + " source"))
 		}
-		m.refuseWhy(runnerReason("dotnet nuget")) // changes package sources
-	default:
-		m.cannotCheck("dotnet " + verb) // workload install, a dll, ...
 	}
+	// restore, build, test, run and the rest use the versions the project pins.
 }
 
 func (m *managerArgs) projectDir(project string) {
@@ -151,14 +133,8 @@ func (m *managerArgs) other(values []string) {
 		switch verb {
 		case "add":
 			m.versionOption("rubygems", rest, "--version", "-v")
-		case "install", "check", "list", "show", "info", "outdated", "config", "platform", "doctor":
-			if verb == "config" && len(rest) > 0 && !oneOf(rest[0], "list", "get") {
-				m.refuseWhy(runnerReason("bundle config"))
-				return
-			}
-			if verb == "install" {
-				m.lockfileInstall(rest)
-			}
+		case "install":
+			m.lockfileInstall(rest)
 		case "update":
 			if len(pos) == 0 || len(pos) != len(rest) {
 				m.cannotCheck("bundle update without gem names") // updates every gem
@@ -167,14 +143,18 @@ func (m *managerArgs) other(values []string) {
 			for _, name := range pos {
 				m.add("rubygems", name, "")
 			}
+		case "lock":
+			if oneOf("--update", rest...) {
+				m.cannotCheck("bundle lock --update")
+			}
+		case "config":
+			if resolutionSetting(rest) || oneOf("mirror", rest...) {
+				m.refuseWhy(registrySettingReason("bundle config"))
+			}
 		case "exec":
 			if len(rest) > 0 {
 				m.follow(rest[0], rest[1:])
-				return
 			}
-			m.refuse()
-		default:
-			m.refuseWhy(runnerReason("bundle " + verb)) // lock --update and others
 		}
 	case "gem":
 		switch verb {
@@ -187,11 +167,18 @@ func (m *managerArgs) other(values []string) {
 			if len(pos) == 0 || len(pos) != len(rest) {
 				m.cannotCheck("gem update")
 			}
-		case "list", "search", "info", "specification", "env", "contents", "which", "uninstall":
-		default:
-			m.refuseWhy(runnerReason("gem " + verb))
+		case "sources":
+			if oneOf("--add", rest...) || oneOf("-a", rest...) {
+				m.refuseWhy(registrySettingReason("gem sources --add"))
+			}
+		case "exec":
+			m.cannotCheck("gem exec") // downloads and runs a gem
 		}
 	case "composer":
+		if verb == "global" && len(rest) > 0 {
+			verb, rest = rest[0], rest[1:]
+			pos = positionals(rest)
+		}
 		switch verb {
 		case "require", "update", "u", "upgrade", "create-project":
 			if verb == "create-project" {
@@ -219,39 +206,30 @@ func (m *managerArgs) other(values []string) {
 			}
 		case "install", "i":
 			m.lockfileInstall(rest)
-		case "show", "outdated", "validate", "licenses", "depends", "why", "why-not", "audit", "check-platform-reqs", "status", "diagnose", "info":
-		default:
-			m.refuseWhy(runnerReason("composer " + verb)) // run-script, exec, global, config ...
+		case "config":
+			if len(rest) > 0 && (strings.HasPrefix(rest[0], "repositories") || resolutionSetting(rest)) {
+				m.refuseWhy(registrySettingReason("composer config"))
+			}
 		}
 	case "mvn":
 		m.maven(values)
-	case "gradle", "gradlew":
-		for _, t := range values {
-			if strings.HasPrefix(t, "-") || !buildTarget(t) {
-				m.refuseWhy(notUnderstood("gradle " + t + " is not a build or test task the hook allows"))
-				return
-			}
-		}
-		if m.e.wroteCode {
-			m.refuseWhy(plantReason)
-		}
 	case "dart", "flutter":
 		m.dart(verb, rest)
 	case "mix":
 		switch {
 		case oneOf(verb, "archive.install", "escript.install") && len(rest) == 3 && rest[0] == "hex":
 			m.add("hex", rest[1], rest[2])
-		case verb == "deps.get" || oneOf(verb, "test", "compile", "format", "deps.tree", "hex.info", "help"):
+		case oneOf(verb, "archive.install", "escript.install", "local.hex", "local.rebar"):
+			m.cannotCheck("mix " + verb)
 		case verb == "deps.update" && len(pos) > 0 && len(pos) == len(rest):
 			for _, name := range pos {
 				m.add("hex", name, "")
 			}
-		default:
-			m.cannotCheck("mix " + verb)
+		case verb == "deps.update":
+			m.cannotCheck("mix deps.update " + strings.Join(rest, " "))
 		}
 	case "cabal", "stack":
-		switch {
-		case oneOf(verb, "install", "v2-install"):
+		if oneOf(verb, "install", "v2-install") {
 			if len(pos) == 0 || len(pos) != len(rest) {
 				m.refuse()
 				return
@@ -263,18 +241,18 @@ func (m *managerArgs) other(values []string) {
 				}
 				m.add("hackage", name, version)
 			}
-		case oneOf(verb, "build", "test", "v2-build", "v2-test", "update", "list", "info", "path", "ls"):
-		default:
-			m.cannotCheck(m.name + " " + verb)
 		}
-	default:
-		// Other package managers: CocoaPods, system and language-version
-		// managers. Only reads are allowed.
-		if oneOf(verb, "list", "ls", "info", "search", "show", "outdated", "config", "doctor", "deps", "leaves", "which", "current", "home", "--prefix") && (verb != "config" || len(rest) == 0) {
-			return
+	case "pod":
+		if verb == "update" {
+			m.cannotCheck("pod update")
 		}
-		m.cannotCheck(m.name + " " + verb)
+	case "ncu", "npm-check-updates":
+		if oneOf("-u", values...) || oneOf("--upgrade", values...) {
+			m.cannotCheck(m.name + " -u") // rewrites dependency versions
+		}
 	}
+	// System package managers (brew, apt, apk, ...) install packages outside
+	// the ecosystems deptrust checks; they are let through.
 }
 
 // versionOption adds one gem given as NAME [--version V].
@@ -291,9 +269,9 @@ func (m *managerArgs) versionOption(ecosystem string, rest []string, options ...
 	m.add(ecosystem, rest[0], version)
 }
 
-var mavenPhases = set("clean", "validate", "compile", "test-compile", "test", "package", "verify", "install", "site",
-	"dependency:tree", "dependency:list", "dependency:analyze", "help:effective-pom")
-
+// maven checks dependency:get, and refuses goals that download and run a
+// plugin version given on the command line, version-changing goals and
+// settings files that choose repositories. Builds are allowed.
 func (m *managerArgs) maven(values []string) {
 	var artifact string
 	get := false
@@ -304,50 +282,40 @@ func (m *managerArgs) maven(values []string) {
 			get = true
 		case strings.HasPrefix(t, "-Dartifact="):
 			artifact = strings.TrimPrefix(t, "-Dartifact=")
-		case oneOf(t, "-q", "--quiet", "-B", "--batch-mode", "-o", "--offline", "-e", "-X", "-DskipTests", "-Dmaven.test.skip=true", "-ntp"):
-		case oneOf(t, "-T", "-f", "--file") && k+1 < len(values):
-			if oneOf(t, "-f", "--file") {
-				m.projectDir(values[k+1])
-			}
-			k++
-		case mavenPhases[t]:
-		default:
-			// Profiles, settings files, properties and plugin goals choose
-			// what Maven downloads and runs.
-			m.refuseWhy(runnerReason("mvn " + t))
+		case oneOf(t, "-s", "--settings", "-gs", "--global-settings"):
+			m.refuseWhy(registrySettingReason("mvn " + t))
 			return
+		case strings.HasPrefix(t, "versions:"):
+			m.cannotCheck("mvn " + t) // changes dependency versions
+			return
+		case !strings.HasPrefix(t, "-") && strings.Count(t, ":") >= 3:
+			m.cannotCheck("mvn " + t) // downloads and runs that plugin version
+			return
+		case oneOf(t, "-f", "--file") && k+1 < len(values):
+			m.projectDir(values[k+1])
+			k++
 		}
 	}
-	if artifact != "" || get {
-		parts := strings.Split(artifact, ":")
-		if !get || len(parts) != 3 {
-			m.refuse()
-			return
-		}
-		if parts[2] == "" {
-			m.refuse()
-			return
-		}
-		m.add("maven", parts[0]+":"+parts[1], parts[2])
+	if !get && artifact == "" {
 		return
 	}
-	if m.e.wroteCode {
-		m.refuseWhy(plantReason)
+	// dependency:get: profiles and properties may choose the repository.
+	for _, t := range values {
+		if (strings.HasPrefix(t, "-P") || strings.HasPrefix(t, "-D")) && !strings.HasPrefix(t, "-Dartifact=") {
+			m.refuse()
+			return
+		}
 	}
+	parts := strings.Split(artifact, ":")
+	if !get || len(parts) != 3 || parts[2] == "" {
+		m.refuse()
+		return
+	}
+	m.add("maven", parts[0]+":"+parts[1], parts[2])
 }
 
 func (m *managerArgs) dart(verb string, rest []string) {
-	if verb != "pub" {
-		if oneOf(verb, "run", "test", "analyze", "format", "compile", "doctor", "build", "--version", "devices", "info") {
-			if m.e.wroteCode {
-				m.refuseWhy(plantReason)
-			}
-			return
-		}
-		m.cannotCheck(m.name + " " + verb)
-		return
-	}
-	if len(rest) == 0 {
+	if verb != "pub" || len(rest) == 0 {
 		return
 	}
 	sub, args := rest[0], rest[1:]
@@ -366,54 +334,40 @@ func (m *managerArgs) dart(verb string, rest []string) {
 			name, version, _ := strings.Cut(spec, ":")
 			m.add("pub", name, version)
 		}
-	case oneOf(sub, "get", "deps", "outdated"):
 	case sub == "upgrade" && len(pos) > 0 && len(pos) == len(args):
 		for _, name := range pos {
 			m.add("pub", name, "")
 		}
-	default:
-		m.cannotCheck(m.name + " pub " + sub)
+	case sub == "upgrade":
+		m.cannotCheck(m.name + " pub upgrade without package names")
 	}
 }
 
-// deno checks npm: specifiers it runs, installs or caches; local scripts are
-// code it runs, like any interpreter.
+// deno checks npm: specifiers it runs, installs or caches, and refuses
+// running code from a URL or JSR, which it cannot check.
 func (m *managerArgs) deno(values []string) {
 	if len(values) == 0 {
 		return
 	}
 	verb, rest := values[0], values[1:]
-	switch verb {
-	case "fmt", "lint", "--version", "-v", "help", "info", "doc":
+	if !oneOf(verb, "run", "x", "cache", "add", "install", "compile") {
 		return
-	case "run", "x", "cache", "add", "install", "compile":
-		found := false
-		for _, t := range rest {
-			if strings.HasPrefix(t, "-") {
-				continue
-			}
-			spec, ok := strings.CutPrefix(t, "npm:")
-			if !ok {
-				m.refuseWhy(runnerReason("deno " + verb))
-				return
-			}
-			name, version := splitAtVersion(spec)
+	}
+	for _, t := range rest {
+		if strings.HasPrefix(t, "-") {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(t, "npm:"):
+			name, version := splitAtVersion(strings.TrimPrefix(t, "npm:"))
 			m.add("npm", name, version)
-			found = true
-			if oneOf(verb, "run", "x") {
-				break // the rest are the program's arguments
-			}
-		}
-		if !found {
-			m.refuseWhy(runnerReason("deno " + verb))
-		}
-	case "task":
-		if len(rest) == 0 {
+		case strings.HasPrefix(t, "jsr:") || strings.Contains(t, "://"):
+			m.cannotCheck("deno " + verb + " " + t)
 			return
 		}
-		m.runScript(rest[0])
-	default:
-		m.refuseWhy(runnerReason("deno " + verb))
+		if oneOf(verb, "run", "x") {
+			return // the rest are the program's arguments
+		}
 	}
 }
 
@@ -424,30 +378,28 @@ func (m *managerArgs) nodeTools(values []string) {
 		return
 	}
 	verb, rest := values[0], values[1:]
-	switch {
-	case m.name == "corepack" && oneOf(verb, "use", "prepare", "install", "up") || m.name == "volta" && oneOf(verb, "install", "pin", "fetch"):
-		found := false
-		for _, t := range rest {
-			if oneOf(t, "--activate", "-g", "--global", "-a", "--all") {
-				continue
-			}
-			if strings.HasPrefix(t, "-") {
-				m.refuse()
-				return
-			}
-			name, version := splitAtVersion(t)
-			if oneOf(name, "node", "nodejs") {
-				m.cannotCheck(m.name + " " + verb + " node")
-				return
-			}
-			m.add("npm", name, version)
-			found = true
+	downloads := m.name == "corepack" && oneOf(verb, "use", "prepare", "install", "up") || m.name == "volta" && oneOf(verb, "install", "pin", "fetch")
+	if !downloads {
+		return
+	}
+	found := false
+	for _, t := range rest {
+		if oneOf(t, "--activate", "-g", "--global", "-a", "--all") {
+			continue
 		}
-		if !found {
-			m.cannotCheck(m.name + " " + verb)
+		if strings.HasPrefix(t, "-") {
+			m.refuse()
+			return
 		}
-	case oneOf(verb, "list", "which", "--version", "-v", "help"):
-	default:
-		m.refuseWhy(runnerReason(m.name + " " + verb))
+		name, version := splitAtVersion(t)
+		if oneOf(name, "node", "nodejs") {
+			m.cannotCheck(m.name + " " + verb + " node")
+			return
+		}
+		m.add("npm", name, version)
+		found = true
+	}
+	if !found && m.name == "volta" || !found && verb != "install" {
+		m.cannotCheck(m.name + " " + verb)
 	}
 }

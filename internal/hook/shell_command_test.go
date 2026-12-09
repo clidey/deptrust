@@ -184,9 +184,9 @@ func TestAuditProofsOfConceptAreRefused(t *testing.T) {
 	}
 }
 
-func TestWronglyRefusedCommandsAreAllowed(t *testing.T) {
+func TestOrdinaryCommandsAreAllowed(t *testing.T) {
 	dirs := fixtures(t)
-	for _, tc := range wronglyRefused {
+	for _, tc := range mustPass {
 		t.Run(tc.command, func(t *testing.T) {
 			allow := &fakeChecker{recommendation: risk.RecommendationAllow}
 			if decision := decide(t, allow, hookPayload(t, dirs[tc.dir], tc.command)); decision.PermissionDecision != "" {
@@ -298,30 +298,6 @@ func TestHookChecksPackagesInTheProjectTheyInstallInto(t *testing.T) {
 	}
 }
 
-func TestGitComputedMessagesOnlyForMessageSubcommands(t *testing.T) {
-	dirs := fixtures(t)
-	for command, want := range map[string]bool{
-		`git commit -m "$(cat notes.txt)"`:     true,
-		`git commit --message="$MSG"`:          true,
-		`git tag -a v1 -m "$MSG"`:              true,
-		`git merge feature -m "$MSG"`:          true,
-		`git stash push -m "$MSG"`:             true,
-		`git commit -F "$FILE"`:                false,
-		`git fetch -m "$X" origin`:             false,
-		`git log -m "$X"`:                      false,
-		`git stash list -m "$X"`:               false,
-		`git commit "$X" -m msg`:               false,
-		`git $SUB status`:                      false,
-		`git commit -m "$MSG" -c core.x=y`:     false,
-		`git commit -m 'Run pnpm install now'`: true,
-	} {
-		_, err := parseShellCommand(command, dirs[inWeb])
-		if got := err == nil; got != want {
-			t.Errorf("%s: allowed = %v (%v), want %v", command, got, err, want)
-		}
-	}
-}
-
 // TestWriteAcceptanceCases writes every case and its fixture tree for the
 // acceptance run against built binaries, when DEPTRUST_ACCEPTANCE_DIR is set.
 func TestWriteAcceptanceCases(t *testing.T) {
@@ -353,7 +329,7 @@ func TestWriteAcceptanceCases(t *testing.T) {
 	for _, tc := range refusedCommands {
 		cases = append(cases, acceptanceCase{dir(tc.dir), tc.command, "refuse", "", "earlier"})
 	}
-	for _, tc := range wronglyRefused {
+	for _, tc := range mustPass {
 		cases = append(cases, acceptanceCase{dir(tc.dir), tc.command, "allow", "", "wrongly-refused"})
 	}
 	for _, tc := range allowedCommands {

@@ -194,7 +194,12 @@ func (m *managerArgs) uvRun(rest []string) {
 			name, version := splitPythonSpec(rest[i+1])
 			m.add("pypi", name, version)
 			i++
-		case uvSyncOptions[t] || t == "--no-sync":
+		case uvSyncOptions[t] || oneOf(t, "--no-sync", "--no-project", "--isolated", "--no-env-file", "--active", "--no-editable"):
+		case oneOf(t, "--project", "--directory", "--python", "-p", "--package", "--env-file", "--group", "--extra",
+			"--only-group") && i+1 < len(rest):
+			i++ // a value that picks the project, interpreter or groups, not packages
+		case strings.HasPrefix(t, "--") && strings.Contains(t, "=") && oneOf(strings.SplitN(t, "=", 2)[0], "--project",
+			"--directory", "--python", "--package", "--env-file", "--group", "--extra", "--only-group"):
 		case t == "--":
 			if i+1 < len(rest) {
 				m.follow(rest[i+1], rest[i+2:])
@@ -205,8 +210,7 @@ func (m *managerArgs) uvRun(rest []string) {
 			return
 		default:
 			if strings.HasSuffix(strings.ToLower(t), ".py") {
-				m.e.python("python", []shellWord{plainWord(t)}, evalCtx{dir: m.dir, stdin: m.ctx.stdin})
-				return
+				return // a script in the project environment
 			}
 			m.follow(t, rest[i+1:])
 			return
