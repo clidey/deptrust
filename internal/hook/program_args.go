@@ -29,12 +29,6 @@ var sedExecRE = regexp.MustCompile(`(?:^|[;\s{}]|\d)e\s|/[gpiImM0-9]*e[gpiImM0-9
 // git -c core.pager='...'), except where the arguments are data.
 func (e *evaluator) programArgs(name string, args []shellWord) {
 	text := strings.Join(wordTexts(args), " ")
-	if !dataPrograms[name] && computedThenInstallVerb(args) {
-		// run0 $PM add x, chroot / ${A#x} add y: a computed word that may
-		// be a package manager, then an install verb.
-		e.refuse(computedReason)
-		return
-	}
 	if !mentionsInstallText(text) {
 		return
 	}
@@ -91,24 +85,6 @@ func gitDataUse(args []shellWord) bool {
 	return true
 }
 
-func computedThenInstallVerb(args []shellWord) bool {
-	for i := 0; i+1 < len(args); i++ {
-		if _, ok := args[i].literal(); ok {
-			continue
-		}
-		if i > 0 {
-			// git -C $r add, adb -s $E install: the value of an option.
-			if prev, ok := args[i-1].literal(); ok && strings.HasPrefix(prev, "-") && !strings.Contains(prev, "=") && prev != "--" {
-				continue
-			}
-		}
-		if t, ok := args[i+1].literal(); ok && (mentionVerbs[strings.ToLower(t)] || oneOf(t, "x", "exec", "dlx")) {
-			return true
-		}
-	}
-	return false
-}
-
 func firstPositional(args []shellWord) string {
 	for _, w := range args {
 		if !strings.HasPrefix(w.raw, "-") {
@@ -116,71 +92,4 @@ func firstPositional(args []shellWord) string {
 		}
 	}
 	return ""
-}
-
-// literalCodePrinter reports an interpreter running literal code, in its
-// arguments or a heredoc, that names no install or download:
-// eval "$(python3 - <<'EOF' ... print('export A=...') EOF)" prints settings
-// computed from local files.
-func literalCodePrinter(c shellCommand) bool {
-	if c.group != nil || c.loop != nil || len(c.assigns) > 0 {
-		return false
-	}
-	inline, script := false, false // code in the command; a script file
-	text := make([]string, 0, len(c.words)+1)
-	for i, w := range c.words {
-		t, ok := w.literal()
-		if !ok {
-			return false
-		}
-		switch {
-		case oneOf(t, "-c", "-e", "-p"):
-			inline = true
-		case i > 0 && !inline && t != "-" && !strings.HasPrefix(t, "-"):
-			script = true
-		}
-		text = append(text, t)
-	}
-	if script {
-		return false
-	}
-	for _, r := range c.redirs {
-		switch {
-		case r.body != nil:
-			inline = true
-			text = append(text, *r.body)
-		case r.op == "<<<" || r.op == "<":
-			return false // code or data from elsewhere
-		}
-	}
-	code := strings.Join(text, " ")
-	if !inline {
-		return false
-	}
-	return !mentionsInstallText(code) && !downloadsAndRuns(code) && !strings.Contains(code, "http")
-}
-
-// Programs that print shell code for eval "$(...)" to set up the
-// environment; their output is not an install.
-var envPrinters = set("ssh-agent", "fnm", "direnv", "nodenv", "pyenv", "rbenv", "jenv", "goenv", "rtx", "mise", "brew",
-	"conda", "mamba", "micromamba", "opam", "zoxide", "starship", "thefuck", "atuin", "keychain", "gpg-agent",
-	"rustup", "volta", "asdf", "nvm", "pnpm", "npm", "kubectl", "helm", "gh", "docker", "minikube", "colima", "gcloud",
-	"aws", "op", "1password", "dircolors", "locale", "luarocks", "pip", "poetry", "uv", "deno", "bun", "zellij", "tmux")
-
-// envPrinterSubst reports a substitution that runs one command naming an
-// environment printer, the eval "$(fnm env)" idiom.
-func envPrinterSubst(sc *shellScript) bool {
-	if sc == nil || len(sc.commands) != 1 || len(sc.commands[0].words) == 0 {
-		return false
-	}
-	name, _, ok := programName(sc.commands[0].words[0])
-	if ok && isInterpreter(name) {
-		return literalCodePrinter(sc.commands[0])
-	}
-	if !ok || !envPrinters[name] {
-		return false
-	}
-	// pnpm add, npm install and the like print nothing to eval; the
-	// substitution itself is checked as a command.
-	return !mentionsInstallText(scriptText(sc))
 }

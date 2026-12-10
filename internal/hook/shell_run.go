@@ -11,9 +11,7 @@ var followedShells = set("sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yas
 var shellValueOptions = set("-o", "+o", "-O", "+O", "--rcfile", "--init-file", "--emulate")
 
 // shell follows `sh -c '<code>'` and a literal heredoc or here-string read on
-// stdin. A script file is run without reading it. A shell reading a pipe runs
-// whatever the earlier command printed, such as a downloaded install script,
-// and is refused.
+// stdin. Script files and pipeline output are opaque.
 func (e *evaluator) shell(name string, args []shellWord, ctx evalCtx) {
 	if !followedShells[name] {
 		if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
@@ -77,14 +75,12 @@ func (e *evaluator) shellStdin(name string, ctx evalCtx) {
 	case stdinText:
 		// What the script reads from stdin is the rest of the script.
 		e.runCode(ctx.stdin.text, evalCtx{dir: ctx.dir, stdin: stdinSource{kind: stdinUnknown}})
-	default:
-		e.refuse(pipedShellReason(name))
 	}
 }
 
 // computedCode follows code given to a shell, eval or trap: literal code is
 // read like any command; code from a substitution or variable cannot be read,
-// so it is refused if it may download and run something or install.
+// so only visible install text is checked.
 func (e *evaluator) computedCode(what string, w shellWord, ctx evalCtx) {
 	if code, ok := w.literal(); ok {
 		e.runCode(code, ctx)
@@ -117,24 +113,10 @@ func codeWithVariables(words []shellWord) (string, bool) {
 	return strings.Join(parts, " "), literal
 }
 
-// computedWords refuses code built from variables or substitutions, unless
-// every part is a substitution of a command that is neither a download nor
-// an install (eval "$(ssh-agent -s)", eval "$(fnm env)").
+// computedWords checks only visible install text in a computed argument.
 func (e *evaluator) computedWords(what string, words []shellWord) {
-	for _, w := range words {
-		for _, p := range w.parts {
-			switch p.kind {
-			case partParam:
-				e.refuse(notUnderstood(what + " runs code from a variable, which may be an install"))
-				return
-			case partSubst:
-				if !envPrinterSubst(p.sub) {
-					text := strings.TrimSpace(scriptText(p.sub))
-					e.refuse(notUnderstood(what + " runs code printed by " + text + ", which may be a downloaded install script or an install"))
-					return
-				}
-			}
-		}
+	if mentionsInstallText(strings.Join(wordTexts(words), " ")) {
+		e.refuse(runnerReason(what))
 	}
 }
 

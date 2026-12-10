@@ -446,17 +446,11 @@ Dependency commands that cannot be checked (`composer update` without names,
 `uv lock --upgrade`, `npm audit fix`, `pnpm link`, `bundle lock --update`) are
 refused.
 
-The hook refuses only when a dependency command is involved in a place it
-cannot read exactly: a computed program name followed by an install verb
-(`$PM install x`, `$(which pnpm) add x`), a package name or subcommand from a
-variable or substitution, `eval` or `sh -c` of computed code (except environment
-setup such as `eval "$(fnm env)"`), a downloaded script piped or substituted
-into a shell or interpreter (`curl ... | sh`, `bash <(curl ...)`), install text
-in inline interpreter code (`python3 -c`, `node -e`) or in arguments a program
-may run (`make deps CMD='pnpm add x'`, `git -c alias.x='!npm i y'`), and shell
-syntax it does not model that mentions an install. Commit messages, PR bodies
-and grep patterns that mention an install are data. Malformed hook input is
-refused.
+The hook checks identifiable package-manager commands, including literal commands
+inside shell wrappers. Computed arguments to a known install can still prevent a
+check. Opaque scripts, piped downloads, and computed interpreter input pass
+through when no package-manager install is visible. For example, reading a PID
+file in an AppleScript command does not trigger a dependency check.
 
 This vets dependency commands; it is not a sandbox. An install deliberately
 hidden from it, for example written into a script that is then run, or spliced

@@ -7,16 +7,8 @@ import (
 	"strings"
 )
 
-// The hook checks commands that add, update, pin or download and run
-// dependencies, and lets everything else through. The evaluator walks the
-// commands the lexer reads: package managers are parsed and their packages
-// checked; wrappers, shells, eval and remote clients are followed into the
-// commands they run. It refuses only when a dependency command is involved in
-// a place it cannot read exactly: a computed program name, computed code for a
-// shell or eval, a downloaded script piped into a shell, or shell syntax the
-// lexer does not model that mentions an install. It is not a sandbox: an
-// install deliberately hidden, for example written into a script that is then
-// run, is not caught.
+// The evaluator follows visible dependency commands through shells and wrappers.
+// Code supplied at runtime is outside the hook's scope.
 
 type stdinKind int
 
@@ -68,8 +60,6 @@ type evaluator struct {
 	installs   bool
 	// values holds literal values the command assigns to variables.
 	values map[string]string
-	// text is the whole command, for checks across a pipeline.
-	text string
 	// remote: the evaluator reads a command that runs in a container or on
 	// another host.
 	remote bool
@@ -101,7 +91,7 @@ func ParseInstallCommand(command string) ([]packageRequest, error) {
 }
 
 func parseShellCommand(command, cwd string) ([]hookRequest, error) {
-	e := &evaluator{text: command}
+	e := &evaluator{}
 	e.runText(command, evalCtx{dir: dirState{path: cwd, known: true}})
 	if e.err == nil && e.sourceVariable != "" && len(e.requests) > 0 {
 		e.refuse(sourceVariableReason(e.sourceVariable))
@@ -139,9 +129,9 @@ func (e *evaluator) runText(code string, ctx evalCtx) {
 }
 
 // unreadable handles code the lexer does not model: it is allowed unless it
-// mentions an install or downloads something and runs it.
+// mentions a package-manager install.
 func (e *evaluator) unreadable(code, why string) {
-	if mentionsInstallText(code) || downloadsAndRuns(code) || computedInstall(code) {
+	if mentionsInstallText(code) {
 		e.refuse(notUnderstood(why))
 	}
 }
@@ -296,25 +286,6 @@ func (e *evaluator) resolveProgram(w shellWord) ([]shellWord, bool) {
 	return words, true
 }
 
-// computedProgramInstalls reports a computed program name that may be a
-// package manager: its arguments start with an install verb ($PM install x,
-// $(which pnpm) add y) or mention an install.
-func computedProgramInstalls(words []shellWord) bool {
-	for _, w := range words[1:] {
-		t, ok := w.literal()
-		if !ok {
-			continue
-		}
-		if !strings.HasPrefix(t, "-") {
-			if mentionVerbs[strings.ToLower(t)] || oneOf(t, "x", "exec", "dlx") {
-				return true
-			}
-			break
-		}
-	}
-	return mentionsInstallText(strings.Join(wordTexts(words), " "))
-}
-
 // noteAssignment records a variable that changes where packages come from.
 func (e *evaluator) noteAssignment(name string) {
 	if e.sourceVariable == "" && packageSourceVariable(name) {
@@ -371,16 +342,7 @@ func (e *evaluator) simple(assigns []assignment, words []shellWord, ctx evalCtx)
 		if resolved, found := e.resolveProgram(words[0]); found {
 			return e.simple(assigns, append(resolved, words[1:]...), ctx)
 		}
-		if words[0].raw == computedWord().raw {
-			// xargs env, find -exec {}: the program comes from data.
-			e.refuse(computedReason)
-			return ctx.dir
-		}
-		// $PM install x, $(which pnpm) add x: the program cannot be read,
-		// and may be a package manager.
-		if computedProgramInstalls(words) {
-			e.refuse(computedReason)
-		}
+
 		return ctx.dir
 	}
 	args := words[1:]

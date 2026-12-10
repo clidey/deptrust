@@ -20,8 +20,7 @@ var pythonManagerModules = set("pip", "pip3", "pipx", "poetry", "pdm", "pipenv",
 
 // interpreter checks an interpreter: python -m pip and other package-manager
 // modules are parsed like the managers; inline code and code read on stdin
-// are refused when they name an install literally; a program read from a
-// pipe, such as a downloaded script, is refused. Script files run as usual.
+// are checked for visible installs. Script files and pipeline output are opaque.
 // pythonModule reads Python's options the way CPython does and returns the
 // module -m names and the arguments after it (module "" when there is none).
 // Short options cluster (-Im pip, -mpip); -W and -X take the rest of the word
@@ -50,7 +49,9 @@ func (e *evaluator) pythonModule(name string, args []shellWord) (module string, 
 					i++
 				}
 			default:
-				e.refuse(runnerReason(name + " " + long))
+				if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+					e.refuse(runnerReason(name + " " + long))
+				}
 				return "", nil, false
 			}
 			continue
@@ -116,12 +117,7 @@ func (e *evaluator) interpreter(name string, args []shellWord, ctx evalCtx) {
 			if mentionsInstallText(ctx.stdin.text) {
 				e.refuse(runnerReason(name))
 			}
-		case stdinPipe, stdinUnknown:
-			// curl ... | python3 runs a downloaded program; printf ... | node
-			// --check reads local text.
-			if !oneOf(name, "awk", "gawk", "mawk", "nawk") && downloadsAndRuns(e.text) {
-				e.refuse(pipedShellReason(name))
-			}
+
 		}
 	}
 }

@@ -11,18 +11,12 @@ const simpleInstallReason = "deptrust could not fully inspect this install comma
 
 const unknownDirReason = "deptrust cannot tell which project directory this install runs in: the hook has no cwd, or a cd or directory option is not a literal path to an existing directory. Retry from the project directory, or with an absolute literal path: cd /absolute/project && <install command>"
 
-const computedReason = "deptrust refuses a command whose program name is computed (a variable, substitution, glob, or quotes and backslashes in the name), and package-manager commands with computed arguments: they may run an install it cannot check. Write them out literally. " + retryAdvice
-
 func notUnderstood(detail string) string {
-	return "deptrust could not read a command that installs or runs downloaded code: " + detail + ". Run the install as its own simple command, or ask the user to run it. " + retryAdvice
+	return "deptrust could not read a command that names a package install: " + detail + ". Run the install as its own simple command, or ask the user to run it. " + retryAdvice
 }
 
 func runnerReason(runner string) string {
 	return fmt.Sprintf("deptrust could not fully inspect this install command: %s runs it in a way the hook cannot follow. Run the package manager itself instead of through %s. %s", runner, runner, retryAdvice)
-}
-
-func pipedShellReason(shell string) string {
-	return fmt.Sprintf("deptrust cannot inspect commands that %s reads from a pipe, such as a downloaded install script. Save the script to a file, read it, then run the file as its own command (for example: curl -fsSLo /tmp/install.sh <url>, then sh /tmp/install.sh)", shell)
 }
 
 func sourceVariableReason(name string) string {

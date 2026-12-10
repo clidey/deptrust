@@ -68,66 +68,6 @@ func mentionsInstallText(text string) bool {
 	return false
 }
 
-// strongInstallRE matches an install verb as a word: in shell syntax the lexer
-// does not model, together with an expansion, it may follow a computed
-// package-manager name (${A#x} add lodash).
-var strongInstallRE = regexp.MustCompile(`(?:\$\{[^}\s]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\([^)]*\)|` + "`[^`]*`" + `)\S*\s+(?:-\S+\s+)*(?:add|install|isntall|update|upgrade|dlx|binstall|x)(?:\s|$)`)
-
-func computedInstall(text string) bool {
-	return strongInstallRE.MatchString(text) || strongInstallRE.MatchString(stripQuotes(text))
-}
-
-// downloadPipeRE and downloadSubstRE match a download fed to a shell or
-// interpreter: curl ... | sh, sh <(curl ...), eval "$(curl ...)", source
-// <(wget ...).
-var downloadPipeRE = regexp.MustCompile(`(?i)\b(?:curl|wget|fetch|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+)?(?:\S*/)?(sh|bash|zsh|dash|ksh|ash|fish|source|\.|python[0-9.]*|node|perl|ruby|php|iex|pwsh|powershell)\b`)
-var downloadSubstRE = regexp.MustCompile(`(?i)(?:sh|bash|zsh|dash|ksh|source|\.|python[0-9.]*|node|eval)\s+[^;&|\n]*(?:<\(|\$\(|` + "`" + `)\s*(?:curl|wget|fetch)\b`)
-
-// inlineCodeRE matches the options before an interpreter's inline code
-// (python3 -I -c '...', node -e '...'): the download is then its input data,
-// not the code it runs.
-var inlineCodeRE = regexp.MustCompile(`^\s+(?:-[A-Za-z]+\s+)*-([A-Za-z]*[A-Za-z])(?:\s|$)`)
-
-// downloadsAndRuns reports text that downloads code and runs it, after quotes
-// and backslashes are removed.
-func downloadsAndRuns(text string) bool {
-	for _, variant := range []string{text, stripQuotes(text)} {
-		if downloadSubstRE.MatchString(variant) {
-			return true
-		}
-		for _, m := range downloadPipeRE.FindAllStringSubmatchIndex(variant, -1) {
-			if !runsInlineCode(strings.ToLower(variant[m[2]:m[3]]), variant[m[1]:]) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// runsInlineCode reports an interpreter given its code as an argument, so a
-// download piped to it is data: sh -c, python -c or -m, node -e or -p,
-// perl and ruby -e, php -r.
-func runsInlineCode(interpreter, after string) bool {
-	sub := inlineCodeRE.FindStringSubmatch(after)
-	if sub == nil {
-		return false
-	}
-	last := sub[1][len(sub[1])-1:]
-	switch {
-	case oneOf(interpreter, "sh", "bash", "zsh", "dash", "ksh", "ash", "fish"):
-		return last == "c"
-	case strings.HasPrefix(interpreter, "python"):
-		return last == "c" || last == "m"
-	case interpreter == "node":
-		return last == "e" || last == "p"
-	case oneOf(interpreter, "perl", "ruby"):
-		return last == "e"
-	case interpreter == "php":
-		return last == "r"
-	}
-	return false
-}
-
 func stripQuotes(text string) string {
 	return strings.NewReplacer(`'`, "", `"`, "", `\`, "").Replace(text)
 }

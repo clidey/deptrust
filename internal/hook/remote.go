@@ -199,8 +199,8 @@ func (e *evaluator) ssh(args []shellWord, ctx evalCtx) {
 	command := args[i+1:]
 	values, ok := literalWords(command)
 	if !ok {
-		if mentionsInstallText(strings.Join(wordTexts(command), " ")) || downloadsAndRuns(strings.Join(wordTexts(command), " ")) {
-			e.refuse(notUnderstood("a command for ssh is computed here and installs or downloads something"))
+		if mentionsInstallText(strings.Join(wordTexts(command), " ")) {
+			e.refuse(notUnderstood("a command for ssh is computed here and names an install"))
 		}
 		return
 	}
@@ -223,8 +223,8 @@ func (e *evaluator) gcloud(args []shellWord, ctx evalCtx) {
 				value, ok = local[i].literal()
 				if !ok {
 					text := local[i].text()
-					if mentionsInstallText(text) || downloadsAndRuns(text) {
-						e.refuse(notUnderstood("a command for gcloud is computed here and installs or downloads something"))
+					if mentionsInstallText(text) {
+						e.refuse(notUnderstood("a command for gcloud is computed here and names an install"))
 					}
 					continue
 				}
@@ -258,8 +258,8 @@ func (e *evaluator) remoteWords(words []shellWord, stdin stdinSource) {
 	values, ok := literalWords(words)
 	if !ok {
 		text := strings.Join(wordTexts(words), " ")
-		if mentionsInstallText(text) || downloadsAndRuns(text) {
-			e.refuse(notUnderstood("a command for a container or another host is computed here and installs or downloads something"))
+		if mentionsInstallText(text) {
+			e.refuse(notUnderstood("a command for a container or another host is computed here and names an install"))
 		}
 		return
 	}
@@ -300,8 +300,6 @@ func (e *evaluator) remoteArgv(values []string, stdin stdinSource) {
 		switch stdin.kind {
 		case stdinText:
 			e.remoteScript(stdin.text, stdinSource{kind: stdinUnknown})
-		case stdinPipe, stdinUnknown:
-			e.refuse(pipedShellReason(name + " in a container or on another host"))
 		}
 	case isManager(name):
 		e.remoteManager(name, args)
@@ -318,8 +316,6 @@ func (e *evaluator) remoteArgv(values []string, stdin stdinSource) {
 		r := &evaluator{remote: true, depth: e.depth}
 		r.simple(nil, words, evalCtx{})
 		e.adoptRemote(r)
-	case codeInterpreter(name) && readsProgramFromStdin(plainWords(args)) && (stdin.kind == stdinPipe || stdin.kind == stdinUnknown):
-		e.refuse(pipedShellReason(name + " in a container or on another host")) // curl ... | python3
 	default:
 		if mentionsInstallText(strings.Join(values, " ")) && (isInterpreter(name) || commandRunners[name]) {
 			e.refuse(runnerReason(name + " in a container or on another host"))
@@ -333,12 +329,6 @@ func plainWords(values []string) []shellWord {
 		words[i] = plainWord(v)
 	}
 	return words
-}
-
-// codeInterpreter reports a programming language interpreter; database
-// clients read data, not code that can install.
-func codeInterpreter(name string) bool {
-	return isInterpreter(name)
 }
 
 // remoteManager checks a package-manager command that runs in a container or
@@ -412,26 +402,12 @@ func (e *evaluator) remoteCommands(script *shellScript, stdin stdinSource) {
 			// Variables and globs expand there. Code built from them (eval
 			// "$(curl ...)", sh -c "$X") cannot be read; anything else is
 			// refused only if it plainly installs.
-			name, _, plain := programName(words[0])
 			text := strings.Join(wordTexts(words), " ")
-			if mentionsInstallText(text) || downloadsAndRuns(text) ||
-				(!plain || followedShells[name] || oneOf(name, "eval", "source", ".")) && strings.Contains(text, "$") && hasDownloadSubst(words) {
+			if mentionsInstallText(text) {
 				e.refuse(notUnderstood("a command for a container or another host runs computed code or a computed install"))
 			}
 			continue
 		}
 		e.remoteArgv(values, input)
 	}
-}
-
-// hasDownloadSubst reports a substitution that downloads something.
-func hasDownloadSubst(words []shellWord) bool {
-	for _, w := range words {
-		for _, p := range w.parts {
-			if p.kind == partSubst && downloadsAndRuns(scriptText(p.sub)+" | sh") {
-				return true
-			}
-		}
-	}
-	return false
 }
