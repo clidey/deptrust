@@ -4,24 +4,24 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs = { self, nixpkgs }: let
-    version = "0.20.0";
+    version = "0.21.0";
 
     assets = {
       "x86_64-linux" = {
         file = "deptrust_v${version}_linux_amd64.tar.gz";
-        sha256 = "sha256-pq7RpOd3wWEUBiuIjDg/rCOFaR/DSr8aJeKLbJB1QEU=";
+        sha256 = "sha256-yHBJ9+Plo6QkZN9WOuC2/Lh/sP2Wc4L4sYIj6zAK97M=";
       };
       "aarch64-linux" = {
         file = "deptrust_v${version}_linux_arm64.tar.gz";
-        sha256 = "sha256-fz6tk80HPxDobgtUmqKUDIM+7AQCTXKwT+BplyU+VTs=";
+        sha256 = "sha256-MCCOSMV26KW+JbHHNQWXBnEcLB7HsoN8NKeXMnVZFWk=";
       };
       "x86_64-darwin" = {
         file = "deptrust_v${version}_darwin_amd64.tar.gz";
-        sha256 = "sha256-FsUL8/1EFrLz9///S2C14xAphizxPMuPeT30M+Mnkxo=";
+        sha256 = "sha256-SgA2p4FTGrVaIib7YcTY2Vr5InaO6xdj29FLzLAYP4U=";
       };
       "aarch64-darwin" = {
         file = "deptrust_v${version}_darwin_arm64.tar.gz";
-        sha256 = "sha256-qSDGo0ILGN5PAPIJY5l+tMHv4mEr/E8lhnEwIxd8EA8=";
+        sha256 = "sha256-AGZb47fp5g2aeVWl+n4AKaDI8j5S+yzn5a3EQFc0vTY=";
       };
     };
 
