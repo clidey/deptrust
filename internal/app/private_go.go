@@ -61,9 +61,12 @@ func goPrivatePatterns(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+const privateModuleReason = "Private Go module matches GOPRIVATE; public registry and advisory requests were skipped. Advisory coverage is unavailable."
+
 func (a App) unavailableSourceResult(query models.Query, reason string) models.CheckResult {
 	result := models.CheckResult{
-		Ecosystem: query.Ecosystem, Package: query.Package, Version: query.Version,
+		PrivateModule: query.Ecosystem == models.EcosystemGo && reason == privateModuleReason,
+		Ecosystem:     query.Ecosystem, Package: query.Package, Version: query.Version,
 		Recommendation: risk.RecommendationUnknown, Classification: risk.ClassificationUnknown,
 		Reason: reason, Summary: reason, NextAction: "check_manually",
 		RegistryVerification: "unverified", RegistryVerificationReason: reason,

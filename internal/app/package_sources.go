@@ -60,7 +60,7 @@ func prepareSources(ctx context.Context, prepared *models.Query) (string, error)
 			return "", err
 		}
 		if isPrivateGoModule(query, patterns) {
-			return "Private Go module matches GOPRIVATE; public registry and advisory requests were skipped. Advisory coverage is unavailable.", nil
+			return privateModuleReason, nil
 		}
 	}
 	if query.ProjectDir != "" {

@@ -196,6 +196,7 @@ type Signal struct {
 }
 
 type CheckResult struct {
+	PrivateModule              bool              `json:"-"` // Matched the effective GOPRIVATE policy.
 	Ecosystem                  Ecosystem         `json:"ecosystem"`
 	Package                    string            `json:"package"`
 	Version                    string            `json:"version"`

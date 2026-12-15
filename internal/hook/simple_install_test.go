@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/clidey/deptrust/internal/app"
 	"github.com/clidey/deptrust/internal/risk"
 )
 
@@ -130,4 +131,19 @@ func FuzzSimpleInstallCommand(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestPrivateGoHook(t *testing.T) {
+	t.Setenv("GOPRIVATE", "example.com/team/*,corp.example")
+	t.Setenv("GONOSUMDB", "example.com/team/*,corp.example")
+	t.Setenv("GOENV", "off")
+	for _, command := range []string{"go mod download example.com/team/sdk/go@v1.2.3", "go get corp.example/lib@v1.0.0 example.com/team/tool@v1.0.0"} {
+		payload := []byte(`{"tool_name":"Bash","tool_input":{"command":"` + command + `"}}`)
+		if d := decide(t, app.New(), payload); d.PermissionDecision != "" {
+			t.Errorf("%s: %+v", command, d)
+		}
+		if d := decide(t, &fakeChecker{recommendation: risk.RecommendationUnknown}, payload); d.PermissionDecision != "deny" {
+			t.Errorf("ordinary unknown passed: %s", command)
+		}
+	}
 }

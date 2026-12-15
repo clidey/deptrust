@@ -128,6 +128,10 @@ func runShell(ctx context.Context, service packageChecker, in io.Reader, out io.
 		if err != nil {
 			return deny(out, fmt.Sprintf("deptrust could not check %s %s: %v", request.Name, request.Version, err))
 		}
+		// Local GOPRIVATE cannot establish the policy on a remote host.
+		if !request.Remote && result.PrivateModule && result.Recommendation == risk.RecommendationUnknown {
+			continue
+		}
 		if result.Recommendation != risk.RecommendationAllow {
 			reason := fmt.Sprintf("deptrust blocked %s %s@%s: recommendation=%s; %s", request.Ecosystem, request.Name, result.Version, result.Recommendation, result.Summary)
 			return deny(out, reason)
