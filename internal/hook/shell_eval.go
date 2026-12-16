@@ -129,9 +129,9 @@ func (e *evaluator) runText(code string, ctx evalCtx) {
 }
 
 // unreadable handles code the lexer does not model: it is allowed unless it
-// mentions a package-manager install.
+// contains a recognizable dependency command.
 func (e *evaluator) unreadable(code, why string) {
-	if mentionsInstallText(code) {
+	if unreadableInstall(code, e.depth) {
 		e.refuse(notUnderstood(why))
 	}
 }
@@ -196,12 +196,7 @@ func (e *evaluator) command(c shellCommand, ctx evalCtx) dirState {
 		if len(c.words) == 0 {
 			e.noteValue(a)
 		}
-		// P='pnpm add x' or GIT_EDITOR='npm install y': the install may run
-		// from the variable, where the hook cannot follow it.
-		if mentionsInstallText(a.value.text()) {
-			e.refuse(notUnderstood("the variable " + a.name + " holds an install command"))
-			return ctx.dir
-		}
+		e.commandAssignment(a)
 	}
 	if c.group != nil {
 		e.script(c.group, evalCtx{dir: ctx.dir, stdin: stdin})
@@ -340,7 +335,12 @@ func (e *evaluator) simple(assigns []assignment, words []shellWord, ctx evalCtx)
 			return ctx.dir // a test
 		}
 		if resolved, found := e.resolveProgram(words[0]); found {
-			return e.simple(assigns, append(resolved, words[1:]...), ctx)
+			expanded := append(resolved, words[1:]...)
+			if len(resolved) > 1 && e.commandWords(expanded) {
+				e.refuse(simpleInstallReason)
+				return ctx.dir
+			}
+			return e.simple(assigns, expanded, ctx)
 		}
 
 		return ctx.dir
@@ -369,18 +369,22 @@ func (e *evaluator) simple(assigns []assignment, words []shellWord, ctx evalCtx)
 		e.shell(name, args, ctx)
 	case codeBuiltins[name]:
 		e.codeBuiltin(name, args, ctx)
-	case name == "alias" || name == "function":
-		if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
-			e.refuse(runnerReason(name))
+	case name == "alias":
+		for _, arg := range args {
+			if a, ok := assignmentWord(arg); ok && e.commandText(e.argumentValue(a.value)) {
+				e.refuse(runnerReason(name))
+			}
 		}
 	case shellBuiltins[name] || dataBuiltins[name]:
 		e.builtinArgs(name, args)
+	case name == "cross-env":
+		e.wrapper("env", args, ctx)
 	case wrappers[name]:
 		e.wrapper(name, args, ctx)
 	case remoteClients[name]:
 		e.remoteClient(name, args, ctx)
-	case isInterpreter(name):
-		e.interpreter(name, args, ctx)
+	case pythonRE.MatchString(name):
+		e.python(args, ctx)
 	case name == "gh" && ghExtensionInstall(args):
 		e.refuse(ghExtensionReason)
 	default:
@@ -425,21 +429,27 @@ func (e *evaluator) prefixed(name string, args []shellWord, ctx evalCtx) dirStat
 func (e *evaluator) builtinArgs(name string, args []shellWord) {
 	// These run their arguments as code, or keep them in a variable that
 	// may be run later.
-	takesCode := oneOf(name, "complete", "bind", "fc", "emulate", "sched", "zle", "export", "declare", "typeset", "local",
-		"readonly", "integer", "float")
+	takesCode := oneOf(name, "complete", "bind", "fc", "emulate", "sched", "zle")
+	assigns := oneOf(name, "export", "declare", "typeset", "local", "readonly", "integer", "float")
 	for _, w := range args {
-		if a, ok := assignmentWord(w); ok && takesCode {
+		if a, ok := assignmentWord(w); ok && assigns {
+			e.commandAssignment(a)
 			e.noteAssignment(a.name) // export npm_config_registry=...
 		}
-		// Only the literal text: a real substitution is checked as a command.
-		var b strings.Builder
-		for _, p := range w.parts {
-			if p.kind == partLit {
-				b.WriteString(p.text)
+		t := e.argumentValue(w)
+		if takesCode {
+			if name == "bind" {
+				_, t, _ = strings.Cut(t, ":")
+			}
+			if e.commandText(t) {
+				e.refuse(runnerReason(name))
+				return
 			}
 		}
-		t := b.String()
-		if (takesCode || strings.Contains(t, "$(") || strings.Contains(t, "`")) && mentionsInstallText(t) {
+		if name == "printf" && !oneOf(args[0].raw, "-v", "%d", "%i") {
+			continue
+		}
+		if oneOf(name, "test", "[", "shift", "let", "read", "printf") && strings.Contains(t, "[") && e.subscriptCommand(t) {
 			e.refuse(notUnderstood("an install inside an argument zsh may evaluate (" + name + ")"))
 			return
 		}

@@ -57,16 +57,12 @@ var shellBuiltins = set("autoload", "bg", "bindkey", "break", "caller", "chdir",
 	"pushln", "rehash", "sched", "shopt", "suspend", "times", "ulimit", "umask", "unalias", "unfunction", "unhash",
 	"unlimit", "vared", "where", "zmodload", "zstyle")
 
-// Programs that run a command given in their arguments: refused when the
-// command mentions an install, since the hook does not parse their options.
-var commandRunners = set("su", "run0", "pkexec", "chroot", "arch", "script", "watch", "caffeinate", "nix", "nix-shell",
-	"nix-build", "devbox", "direnv", "mise", "asdf", "rtx", "cross-env", "dotenv", "dotenvx", "watchexec", "entr",
-	"nodemon", "concurrently", "npm-run-all", "run-s", "run-p", "parallel", "flock", "chronic", "unbuffer", "setsid",
-	"taskset", "ionice", "chrt", "strace", "ltrace", "gdb", "lldb", "valgrind", "perf", "hyperfine", "systemd-run",
-	"tmux", "screen", "vim", "nvim", "vi", "emacs", "fakeroot", "proot", "bwrap", "firejail", "sandbox-exec", "lxc",
-	"limactl", "vagrant", "xcrun", "sg", "newgrp", "runuser", "unshare", "nsenter", "gosu", "su-exec", "tini",
-	"dumb-init", "rlwrap", "faketime", "torsocks", "proxychains", "proxychains4", "make", "gmake", "just", "task",
-	"tsx", "ts-node", "zx", "helm", "terraform", "ansible", "ansible-playbook", "bazel", "bazelisk", "turbo", "nx")
+// Runners with a command as their first positional argument. Leave
+// interpreters, build tools and arbitrary subcommand arguments opaque.
+var commandRunners = set("run0", "pkexec", "arch", "watch", "caffeinate", "watchexec", "entr",
+	"concurrently", "parallel", "chronic", "unbuffer", "setsid", "strace", "ltrace", "valgrind",
+	"hyperfine", "systemd-run", "fakeroot", "proot", "bwrap", "firejail", "sandbox-exec", "xcrun",
+	"unshare", "nsenter", "tini", "dumb-init", "rlwrap", "torsocks", "proxychains", "proxychains4")
 
 // Wrappers whose command the hook follows.
 var wrappers = set("env", "nice", "timeout", "gtimeout", "stdbuf", "xargs", "find", "sudo", "doas")

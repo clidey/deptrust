@@ -5,7 +5,7 @@ import (
 )
 
 // Shells the hook follows into the code they run. Others (fish, csh,
-// PowerShell, ...) are checked only for install text.
+// PowerShell, ...) are checked only for explicit commands in their arguments.
 var followedShells = set("sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "posh")
 
 var shellValueOptions = set("-o", "+o", "-O", "+O", "--rcfile", "--init-file", "--emulate")
@@ -14,7 +14,7 @@ var shellValueOptions = set("-o", "+o", "-O", "+O", "--rcfile", "--init-file", "
 // stdin. Script files and pipeline output are opaque.
 func (e *evaluator) shell(name string, args []shellWord, ctx evalCtx) {
 	if !followedShells[name] {
-		if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+		if e.commandArgs(args) {
 			e.refuse(runnerReason(name))
 		}
 		return
@@ -80,7 +80,7 @@ func (e *evaluator) shellStdin(name string, ctx evalCtx) {
 
 // computedCode follows code given to a shell, eval or trap: literal code is
 // read like any command; code from a substitution or variable cannot be read,
-// so only visible install text is checked.
+// so check only a command we can resolve.
 func (e *evaluator) computedCode(what string, w shellWord, ctx evalCtx) {
 	if code, ok := w.literal(); ok {
 		e.runCode(code, ctx)
@@ -113,9 +113,9 @@ func codeWithVariables(words []shellWord) (string, bool) {
 	return strings.Join(parts, " "), literal
 }
 
-// computedWords checks only visible install text in a computed argument.
+// computedWords checks the command supplied to a shell builtin.
 func (e *evaluator) computedWords(what string, words []shellWord) {
-	if mentionsInstallText(strings.Join(wordTexts(words), " ")) {
+	if e.commandArgs(words) {
 		e.refuse(runnerReason(what))
 	}
 }

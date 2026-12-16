@@ -62,8 +62,8 @@ func (w shellWord) path() (string, bool) {
 	return t, true
 }
 
-// text is the word with quotes removed and expansions written as $NAME or
-// $(...), for the install-mention backstop.
+// text preserves parameter names but keeps substitution output opaque.
+// command already evaluates each substitution as a separate shell script.
 func (w shellWord) text() string {
 	var b strings.Builder
 	for _, p := range w.parts {
@@ -73,41 +73,10 @@ func (w shellWord) text() string {
 		case partParam:
 			b.WriteString("$" + p.text)
 		case partSubst:
-			b.WriteString(" $( ")
-			b.WriteString(scriptText(p.sub))
-			b.WriteString(" ) ")
+			b.WriteString("$(...)")
 		}
 	}
 	return b.String()
-}
-
-func scriptText(sc *shellScript) string {
-	if sc == nil {
-		return ""
-	}
-	var parts []string
-	for _, c := range sc.commands {
-		for _, a := range c.assigns {
-			parts = append(parts, a.name+"="+a.value.text())
-		}
-		for _, w := range c.words {
-			parts = append(parts, w.text())
-		}
-		for _, r := range c.redirs {
-			parts = append(parts, r.target.text())
-			if r.body != nil {
-				parts = append(parts, *r.body)
-			}
-		}
-		if c.loop != nil {
-			for _, w := range c.loop.items {
-				parts = append(parts, w.text())
-			}
-			parts = append(parts, scriptText(c.loop.body))
-		}
-		parts = append(parts, c.op)
-	}
-	return strings.Join(parts, " ")
 }
 
 func wordTexts(words []shellWord) []string {

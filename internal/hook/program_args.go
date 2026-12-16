@@ -5,91 +5,130 @@ import (
 	"strings"
 )
 
-// Programs whose arguments are data, so naming an install there (a grep
-// pattern, a commit message, a PR body) is not refused.
-var dataPrograms = set("echo", "printf", "print", "cat", "head", "tail", "less", "more", "bat", "wc", "ls", "grep", "egrep",
-	"fgrep", "ag", "ack", "jq", "yq", "diff", "cmp", "deptrust", "which", "type", "whence", "test", "[", "true", "false",
-	":", "touch", "mkdir", "rm", "cp", "mv", "ln", "tee", "sleep", "date", "basename", "dirname", "realpath", "stat",
-	"file", "cut", "tr", "uniq", "column", "nl", "pbcopy", "codegraph", "glab", "jira", "linear", "say", "notify-send",
-	"curl", "wget", "http", "xh")
-
-// Git and GitHub CLI subcommands whose arguments are data.
-var gitDataCommands = set("commit", "tag", "stash", "merge", "notes", "grep", "log", "show", "diff", "blame", "shortlog",
-	"add", "stage", "rm", "mv", "restore", "status", "switch", "checkout", "branch", "reset", "revert", "cherry-pick",
-	"push", "pull", "clone", "init", "describe", "rev-parse", "ls-files", "worktree", "remote", "range-diff", "reflog")
-var ghDataCommands = set("pr", "issue", "release", "repo", "api", "search", "gist", "discussion", "run", "workflow",
-	"label", "project", "browse", "status", "auth", "secret", "variable", "cache", "codespace", "ruleset", "attestation")
-
-// sedExecRE matches a sed e command or s///e flag, which run text as a
-// command.
-var sedExecRE = regexp.MustCompile(`(?:^|[;\s{}]|\d)e\s|/[gpiImM0-9]*e[gpiImM0-9]*(?:$|[\s;}])`)
-
-// programArgs refuses an install named in the arguments of a program that
-// may run them (make deps CMD='pnpm add x', tar --to-command='npm i y',
-// git -c core.pager='...'), except where the arguments are data.
+// Only inspect fields that supply a command. Ordinary options, messages,
+// script bodies and arguments to unknown programs are opaque.
 func (e *evaluator) programArgs(name string, args []shellWord) {
-	text := strings.Join(wordTexts(args), " ")
-	if !mentionsInstallText(text) {
+	if len(args) == 0 {
 		return
 	}
-	switch {
-	case name == "rg":
-		if !strings.Contains(text, "--pre") {
+	switch name {
+	case "git", "gh", "rg", "tar", "sort", "vim", "vi", "nvim", "make", "gmake":
+		e.commandOptions(name, args)
+	case "sed":
+		// The e command and the e substitution flag explicitly invoke a shell.
+		for _, arg := range args {
+			if t, ok := arg.literal(); ok {
+				for _, re := range sedCommands {
+					if match := re.FindStringSubmatch(t); match != nil && e.commandText(match[1]) {
+						e.refuse(runnerReason(name))
+						return
+					}
+				}
+			}
+		}
+	case "su", "runuser":
+		for i, w := range args {
+			if oneOf(w.raw, "-c", "--command") && i+1 < len(args) && e.computedCommand(args[i+1]) {
+				e.refuse(runnerReason(name))
+				return
+			}
+		}
+	case "mise", "asdf", "rtx":
+		if args[0].raw != "exec" && args[0].raw != "x" {
 			return
 		}
-	case name == "sed":
-		if !sedExecRE.MatchString(text) {
+		if _, rest, ok := splitDashDash(args); ok {
+			args = rest
+		} else {
+			args = args[1:]
+		}
+		if e.commandWords(args) {
+			e.refuse(runnerReason(name))
+		}
+	case "just", "task":
+		if args[0].raw == "run" {
+			args = args[1:]
+		} else if _, rest, ok := splitDashDash(args); ok {
+			args = rest
+		} else {
 			return
 		}
-	case name == "git":
-		if gitDataUse(args) {
-			return
+		if e.commandWords(args) {
+			e.refuse(runnerReason(name))
 		}
-	case name == "gh":
-		if sub := firstPositional(args); ghDataCommands[sub] {
-			return
+	default:
+		if commandRunners[name] && e.commandArgs(args) {
+			e.refuse(runnerReason(name))
 		}
-	case dataPrograms[name]:
-		return
 	}
-	e.refuse(runnerReason(name))
 }
 
-// gitDataUse reports a git command whose arguments are data: a listed
-// subcommand, with no -c or --config-env setting a program to run.
-func gitDataUse(args []shellWord) bool {
-	for _, w := range args {
-		t := w.raw
-		if oneOf(t, "-c", "--config-env") || strings.HasPrefix(t, "-c") && len(t) > 2 && !strings.HasPrefix(t, "--") ||
-			strings.HasPrefix(t, "-O") || strings.HasPrefix(t, "--open-files-in-pager") || strings.HasPrefix(t, "--upload-pack") ||
-			strings.HasPrefix(t, "--receive-pack") || strings.HasPrefix(t, "--exec") || strings.HasPrefix(t, "--config") ||
-			t == "-u" || t == "-x" {
-			return false // options that run a program
-		}
-	}
+var sedCommands = []*regexp.Regexp{
+	regexp.MustCompile(`(?:^|[;{}])\s*\d*e\s+(.+)`),
+	regexp.MustCompile(`(?:^|[;{}])\s*\d*s/[^/]*/([^/]+)/[gpiImM0-9]*e[gpiImM0-9]*(?:$|[;\s}])`),
+}
+
+var gitCommandSetting = regexp.MustCompile(`(?i)^(alias\..+|core\.(pager|editor|sshcommand)|pager\..+|sequence\.editor)$`)
+
+func (e *evaluator) commandOptions(name string, args []shellWord) {
 	for i, w := range args {
-		t := w.raw
-		if t == "-C" {
+		t, ok := w.literal()
+		if !ok {
+			if name == "git" && args[0].raw == "fetch" && w.glob {
+				if command, found := strings.CutPrefix(w.text(), "{-u,"); found && e.commandText(strings.TrimSuffix(command, "}")) {
+					e.refuse(runnerReason(name))
+					return
+				}
+			}
 			continue
 		}
-		if !strings.HasPrefix(t, "-") && (i == 0 || args[i-1].raw != "-C") {
-			if !gitDataCommands[t] {
-				return false
+		if t == "--" {
+			break
+		}
+		key, value, inline := strings.Cut(t, "=")
+		switch name {
+		case "git":
+			setting := gitCommandSetting.MatchString(key) && (args[0].raw == "config" ||
+				i > 0 && oneOf(args[i-1].raw, "-c", "--config"))
+			rebase := args[0].raw == "rebase" && oneOf(key, "-x", "--exec")
+			fetch := args[0].raw == "fetch" && key == "-u"
+			if !setting && !rebase && !fetch && !oneOf(key, "--upload-pack", "--receive-pack") {
+				continue
 			}
-			if t == "rebase" {
-				return false
+		case "gh":
+			if args[0].raw == "alias" && i == 3 {
+				value, inline = t, true
+			} else if args[0].raw != "config" || key != "pager" {
+				continue
 			}
-			return true
+		case "tar":
+			if !oneOf(key, "--to-c", "--to-command", "--checkpoint-action", "--use-compress-program", "-I") {
+				continue
+			}
+			value = strings.TrimPrefix(value, "exec=")
+		case "sort":
+			if !oneOf(key, "--compress-p", "--compress-program") {
+				continue
+			}
+		case "rg":
+			if key != "--pre" {
+				continue
+			}
+		case "make", "gmake":
+			if key != "CMD" || !inline {
+				continue
+			}
+		default:
+			if key != "-c" && key != "--cmd" {
+				continue
+			}
+		}
+		if !inline && i+1 < len(args) {
+			value = e.argumentValue(args[i+1])
+		}
+		if e.commandText(strings.TrimPrefix(value, "!")) {
+			e.refuse(runnerReason(name))
+			return
 		}
 	}
-	return true
-}
-
-func firstPositional(args []shellWord) string {
-	for _, w := range args {
-		if !strings.HasPrefix(w.raw, "-") {
-			return w.raw
-		}
-	}
-	return ""
 }

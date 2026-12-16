@@ -7,10 +7,10 @@ import (
 // wrapper follows env, nice, timeout, stdbuf, sudo, doas, xargs and find
 // -exec into the command they run, which is then checked like any other. An
 // option the hook does not know may hide the command, so it is refused only
-// when the rest mentions an install.
+// when the remaining command is a dependency operation.
 func (e *evaluator) wrapper(name string, args []shellWord, ctx evalCtx) {
 	unknown := func(option string) {
-		if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+		if e.commandArgs(args) {
 			e.refuse(runnerReason(name + " " + option))
 		}
 	}
@@ -33,10 +33,7 @@ func (e *evaluator) wrapper(name string, args []shellWord, ctx evalCtx) {
 			if a, isAssign := assignmentWord(args[i]); isAssign {
 				assigns = append(assigns, a)
 				e.noteAssignment(a.name)
-				if mentionsInstallText(a.value.text()) {
-					e.refuse(notUnderstood("the variable " + a.name + " holds an install command"))
-					return
-				}
+				e.commandAssignment(a)
 				continue
 			}
 			t, ok := literal()
@@ -137,7 +134,7 @@ func (e *evaluator) xargs(args []shellWord, ctx evalCtx) {
 			i++
 			goto command
 		case strings.HasPrefix(t, "-"):
-			if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+			if e.commandArgs(args) {
 				e.refuse(runnerReason("xargs " + t))
 			}
 			return
@@ -190,12 +187,14 @@ func replacedWord(w shellWord, replace string) shellWord {
 
 // find follows -exec, -execdir, -ok and -okdir into the command they run,
 // with {} as an unknown argument. A computed word could be one of them, so it
-// is refused when the expression mentions an install.
+// is checked when its value resolves to an execution flag.
 func (e *evaluator) find(args []shellWord, ctx evalCtx) {
 	for i := 0; i < len(args); i++ {
 		t, ok := args[i].literal()
 		if !ok {
-			if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+			fields := strings.Fields(e.argumentValue(args[i]))
+			if len(fields) > 0 && oneOf(fields[0], "-exec", "-execdir", "-ok", "-okdir") &&
+				e.commandWords(append(plainWords(fields[1:]), args[i+1:]...)) {
 				e.refuse(runnerReason("find"))
 				return
 			}
@@ -222,7 +221,7 @@ func (e *evaluator) find(args []shellWord, ctx evalCtx) {
 			previous = v
 		}
 		if end < 0 || len(words) == 0 {
-			if mentionsInstallText(strings.Join(wordTexts(args), " ")) {
+			if e.commandWords(words) {
 				e.refuse(runnerReason("find " + t))
 			}
 			return

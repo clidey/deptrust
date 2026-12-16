@@ -199,7 +199,7 @@ func (e *evaluator) ssh(args []shellWord, ctx evalCtx) {
 	command := args[i+1:]
 	values, ok := literalWords(command)
 	if !ok {
-		if mentionsInstallText(strings.Join(wordTexts(command), " ")) {
+		if e.commandText(strings.Join(wordTexts(command), " ")) {
 			e.refuse(notUnderstood("a command for ssh is computed here and names an install"))
 		}
 		return
@@ -222,8 +222,7 @@ func (e *evaluator) gcloud(args []shellWord, ctx evalCtx) {
 				i++
 				value, ok = local[i].literal()
 				if !ok {
-					text := local[i].text()
-					if mentionsInstallText(text) {
+					if e.computedCommand(local[i]) {
 						e.refuse(notUnderstood("a command for gcloud is computed here and names an install"))
 					}
 					continue
@@ -257,8 +256,7 @@ func (e *evaluator) remoteWords(words []shellWord, stdin stdinSource) {
 	}
 	values, ok := literalWords(words)
 	if !ok {
-		text := strings.Join(wordTexts(words), " ")
-		if mentionsInstallText(text) {
+		if e.commandWords(words) {
 			e.refuse(notUnderstood("a command for a container or another host is computed here and names an install"))
 		}
 		return
@@ -303,23 +301,16 @@ func (e *evaluator) remoteArgv(values []string, stdin stdinSource) {
 		}
 	case isManager(name):
 		e.remoteManager(name, args)
-	case pythonRE.MatchString(name) && len(args) > 1 && args[0] == "-m" && pythonManagerModules[args[1]]:
-		e.remoteManager(args[1], args[2:])
 	case name == "eval":
 		e.remoteScript(strings.Join(args, " "), stdin)
-	case wrappers[name] || commandPrefixes[name]:
+	case wrappers[name] || commandPrefixes[name] || name == "cross-env" || pythonRE.MatchString(name):
 		// sudo, env, nice ... there: check the command they run.
-		words := make([]shellWord, len(values))
-		for i, v := range values {
-			words[i] = plainWord(v)
-		}
+		words := plainWords(values)
 		r := &evaluator{remote: true, depth: e.depth}
 		r.simple(nil, words, evalCtx{})
 		e.adoptRemote(r)
 	default:
-		if mentionsInstallText(strings.Join(values, " ")) && (isInterpreter(name) || commandRunners[name]) {
-			e.refuse(runnerReason(name + " in a container or on another host"))
-		}
+		e.programArgs(name, plainWords(args))
 	}
 }
 
@@ -351,8 +342,7 @@ func (e *evaluator) adoptRemote(r *evaluator) {
 }
 
 // remoteScript checks shell code that runs in a container or on another
-// host. Code the lexer cannot read is allowed unless it mentions an install
-// or downloads and runs something.
+// host. Unsupported syntax uses the same fallback as local commands.
 func (e *evaluator) remoteScript(code string, stdin stdinSource) {
 	script, _, err := parseShell(code, false)
 	if err != nil {
@@ -402,8 +392,7 @@ func (e *evaluator) remoteCommands(script *shellScript, stdin stdinSource) {
 			// Variables and globs expand there. Code built from them (eval
 			// "$(curl ...)", sh -c "$X") cannot be read; anything else is
 			// refused only if it plainly installs.
-			text := strings.Join(wordTexts(words), " ")
-			if mentionsInstallText(text) {
+			if e.commandWords(words) {
 				e.refuse(notUnderstood("a command for a container or another host runs computed code or a computed install"))
 			}
 			continue

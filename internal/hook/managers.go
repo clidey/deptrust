@@ -154,7 +154,7 @@ func (m *managerArgs) node(values []string) {
 		case oneOf(v, "-v", "--version", "-h", "--help") && len(values) == 1:
 			return
 		case m.name == "bun" && oneOf(option, "-e", "--eval", "-p", "--print"):
-			m.refuseWhy(runnerReason("bun " + option))
+			// Inline JavaScript is opaque, just as it is for Node.
 			return
 		default:
 			m.refuse()
@@ -180,11 +180,6 @@ func (m *managerArgs) node(values []string) {
 var npmInstallVerbs = set("install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall", "add", "it", "install-test")
 var npmCleanInstall = set("ci", "cit", "ic", "clean-install", "install-clean", "isntall-clean", "install-ci-test")
 var nodeUpdateVerbs = set("update", "up", "upgrade", "udpate")
-
-// Subcommands that only read, or change nothing that installs.
-var nodeReadVerbs = set("outdated", "list", "ls", "ll", "la", "why", "view", "v", "info", "show", "search", "s", "find",
-	"whoami", "help", "root", "bin", "prefix", "explain", "query", "sbom", "fund", "doctor", "ping", "licenses",
-	"dedupe", "ddp", "import", "prune", "uninstall", "remove", "rm", "un", "r", "unlink", "pack", "-v", "--version")
 
 func (m *managerArgs) nodeVerb(verb string, lead, rest []string) {
 	installVerb := m.name == "npm" && npmInstallVerbs[verb] || m.name == "pnpm" && oneOf(verb, "add", "install", "i") ||
@@ -249,10 +244,6 @@ func (m *managerArgs) nodeVerb(verb string, lead, rest []string) {
 		m.nodeInstall(rest[1:])
 	case verb == "upgrade-interactive" || verb == "constraints" && oneOf("--fix", rest...):
 		m.cannotCheck(m.name + " " + verb) // chooses versions interactively or rewrites them
-	case m.name == "npm" && !nodeReadVerbs[verb] && laterInstallVerb(rest):
-		// An unknown subcommand followed by an install verb (npm frobnicate
-		// install-deps x): an option may hide the real subcommand.
-		m.refuse()
 	}
 	// Anything else (run, test, scripts, publish, start, ...) is not about
 	// adding or updating dependencies.
@@ -274,20 +265,6 @@ func resolutionSetting(args []string) bool {
 
 func registrySettingReason(what string) string {
 	return "deptrust refuses " + what + " of a registry or version-resolution setting: later installs would resolve from somewhere it does not check. Ask the user to change it, or check the package with explicit source_context"
-}
-
-func laterInstallVerb(args []string) bool {
-	for _, a := range args {
-		for _, verb := range []string{"install", "isntall", "add-", "update", "upgrade"} {
-			if strings.HasPrefix(a, verb) {
-				return true
-			}
-		}
-		if oneOf(a, "add", "i") {
-			return true
-		}
-	}
-	return false
 }
 
 // Options of an install from the lockfile or manifest that do not choose

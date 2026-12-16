@@ -234,14 +234,6 @@ func (m *managerArgs) cargo(values []string) {
 		m.cargoInstall(verb, rest)
 	case "upgrade":
 		m.cargoUpgrade(rest)
-	case "build", "b", "test", "t", "check", "c", "clippy", "doc", "d", "bench", "run", "r", "fmt", "tree", "metadata",
-		"fetch", "vendor", "clean", "package", "publish", "search", "remove", "rm", "new", "init", "generate-lockfile":
-	default:
-		// A cargo plugin followed by an install verb (cargo some-plugin
-		// update -p x) may install.
-		if laterInstallVerb(rest) {
-			m.refuse()
-		}
 	}
 	// Builds, tests and other subcommands use the versions Cargo.lock pins.
 }

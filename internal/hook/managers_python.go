@@ -176,7 +176,7 @@ func (m *managerArgs) uv(verb string, rest []string) {
 	case "run":
 		m.uvRun(rest)
 	case "venv", "tree", "version", "--version", "help", "export", "cache":
-		if verb == "cache" && (len(rest) == 0 || rest[0] != "clean") {
+		if verb == "cache" && (len(rest) == 0 || !oneOf(rest[0], "clean", "dir")) {
 			m.refuseWhy(runnerReason("uv cache"))
 		}
 	default:

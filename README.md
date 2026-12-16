@@ -446,18 +446,22 @@ Dependency commands that cannot be checked (`composer update` without names,
 `uv lock --upgrade`, `npm audit fix`, `pnpm link`, `bundle lock --update`) are
 refused.
 
-The hook checks identifiable package-manager commands, including literal commands
-inside shell wrappers. Computed arguments to a known install can still prevent a
-check. Opaque scripts, piped downloads, and computed interpreter input pass
-through when no package-manager install is visible. For example, reading a PID
-file in an AppleScript command does not trigger a dependency check.
+The hook checks package managers in command position, including Python manager
+modules invoked with `-m`. It follows supported shell wrappers, command
+substitutions and literal shell scripts passed through `sh -c` or a heredoc.
+A computed package argument can still prevent verification. In a compound
+command, printing an example does not exempt a separate install from checks.
 
-This vets dependency commands; it is not a sandbox. An install deliberately
-hidden from it, for example written into a script that is then run, or spliced
-together inside interpreter code, is not caught. Builds, tests and scripts run
-the project's own code, and system package managers (`brew`, `apt`, `apk`) are
-outside the ecosystems it checks. Install commands without explicit package
-names do not audit the manifest or lockfile.
+The hook leaves ordinary arguments, inline interpreter code, script files,
+piped input and unknown extensions opaque. A Python dictionary lookup or a
+JavaScript string containing an install example triggers no registry request.
+This also means a script that launches a package manager internally can install
+packages without a check. Unsupported shell syntax and dynamically assembled
+commands can also escape inspection. The hook is not a sandbox.
+
+Builds, tests and scripts run the project's own code. System package managers
+(`brew`, `apt`, `apk`) are outside the ecosystems it checks. Install commands
+without explicit package names do not audit the manifest or lockfile.
 
 When the `gh` CLI is available, guided setup also offers to use its existing local login for hook checks. This writes only `DEPTRUST_GITHUB_AUTH=gh`, never a GitHub token, so hook subprocesses can avoid unauthenticated GitHub API rate limits.
 
