@@ -40,7 +40,9 @@ func mentionsInstall(tokens []string) bool {
 		words := 0
 		for j := i + 1; j < len(tokens) && words < 5; j++ {
 			next := strings.ToLower(tokens[j])
-			if mentionVerbs[next] {
+			// A wheel is a Hatch build target. Keep scanning for other
+			// verbs and nested managers, including pip in a Hatch script.
+			if mentionVerbs[next] && (next != "wheel" || name != "hatch") {
 				return true
 			}
 			if next != "" && !strings.HasPrefix(next, "-") {
